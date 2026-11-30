@@ -2,7 +2,7 @@
 
 > **面向银行大模型生产应用的全链路安全管控平台**
 > 文档版本：v1.0　|　适用代码版本：`main`
-> 维护责任：梅涵（网关/业务/前端）· 段利欢（链下后端）· 史晨东（AI 服务）
+> 维护责任：段利欢（Go 网关与接口实现）· 梅涵（前端与联调契约）· 史晨东（AI 服务）
 
 ---
 
@@ -124,29 +124,51 @@
 
 #### `GET /api/v1/audit/requests`
 
-分页查询请求列表。
+分页查询请求列表。审计数据库可用时返回真实审计记录（支持过滤），否则回退到合约客户端的桩数据。
 
 **查询参数**
 
 | 参数 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
-| `offset` | int | `0` | 起始偏移量 |
-| `limit` | int | `20` | 每页条数 |
+| `offset` | int | `0` | 起始偏移量，负数按 0 处理 |
+| `limit` | int | `20` | 每页条数，越界（≤0 或 >200）回落到默认值 |
+| `username` | string | — | 按调用账号过滤（仅审计库数据源） |
+| `verdict` | string | — | 按结论过滤：`pass` / `block`（仅审计库数据源） |
+| `scene` | string | — | 按场景过滤：`attack-test` / `access-test`（仅审计库数据源） |
 
 **响应 `data`**
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `items` | object[] | 对账结果列表（元素结构见 `ReconciliationResult`） |
+| `items` | object[] | 审计记录列表；数据库不可用时为对账结果列表（`ReconciliationResult`） |
 | `total` | int64 | 记录总数 |
 | `page` | int | 当前页码（1 起） |
 | `size` | int | 每页条数 |
+
+`items` 元素（审计数据源）：
+
+```jsonc
+{
+  "id": 1,
+  "request_id": "req-0a2702fb45120355",
+  "username": "anonymous",           // 取 X-Username 头，缺省 anonymous
+  "role": "",
+  "data_level": "",
+  "scene": "attack-test",            // attack-test | access-test
+  "prompt_hash": "0x…",              // 提示词 SHA-256，不落明文
+  "verdict": "pass",                 // pass | block
+  "block_stage": "",                 // 被拦截的阶段 key
+  "risk_type": "normal",
+  "total_latency_ms": 59,
+  "created_at": "2026-11-28T15:52:03+08:00"
+}
+```
 
 ---
 
 #### `GET /api/v1/audit/requests/:requestId`
 
-查询单个请求的对账详情，审计溯源页拓扑图的数据源。
+查询单个请求的详情：有审计记录时返回 `audit` + `reconciliation`，否则仅返回 `reconciliation`。
 
 **路径参数**
 
@@ -158,6 +180,12 @@
 
 ```jsonc
 {
+  // 审计库中存在该请求时返回，字段同上
+  "audit": {
+    "request_id": "req-0a2702fb45120355",
+    "scene": "attack-test",
+    "verdict": "pass"
+  },
   "reconciliation": {
     "request_id": "REQ-20260826-0003",
     "consistent": false,               // 四节点指纹是否一致
@@ -384,18 +412,26 @@
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
 | `username` | string | 否 | 用户名，缺省为 `demo` |
-| `password` | string | 否 | 演示阶段不校验 |
+| `password` | string | 否 | 内置账号必须与该账号口令匹配（bcrypt 校验）；未知账号不校验 |
 
 **响应 `data`**
 
 ```jsonc
 {
   "token": "demo-token-1700000000000000000",
-  "user": { "username": "admin", "role": "风控审核员", "dataLevel": "L3" }
+  "user": { "username": "admin", "role": "管理员", "dataLevel": "L4" }
 }
 ```
 
-> **实现说明**：演示接口，任意账号密码均可登录并签发占位令牌。接入真实认证后此接口需替换为基于链上地址签名的挑战-响应认证。
+**错误**
+
+| 状态码 | 场景 |
+| --- | --- |
+| `401` | 账号存在但口令错误。不区分"账号不存在"，避免攻击者枚举有效账号 |
+
+> **实现说明**：内置账号（`admin` / `risk_01` / `teller_01`）的口令以 bcrypt 哈希保存，
+> 登录时真实比对，源码中不保留任何明文口令；账号不存在时仍沿用演示逻辑签发占位令牌，
+> 以便前端在未接真实认证前自由登录。接入链上地址签名的挑战-响应认证后需移除该回退分支。
 
 ---
 
@@ -457,10 +493,11 @@ Prompt 注入 / 越狱攻击模拟。网关会**真实调用** AI 输入检测�
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `totalRequests` | int | 今日总请求数 |
-| `blockedToday` | int | 今日拦截量 |
-| `blockRate` | float | 拦截率（%） |
-| `highRiskUsers` | int | 高风险用户数 |
+| `totalRequests` | int | 近 24 小时总请求数 |
+| `blockedToday` | int | 近 24 小时拦截量 |
+| `blockRate` | float | 拦截率（%，保留两位小数） |
+| `highRiskUsers` | int | 近 24 小时出现过的不同调用账号数 |
+| `dataSource` | string | `audit_log`（基于审计库实时聚合）或 `demo`（数据库不可用时的演示基线） |
 
 ---
 
