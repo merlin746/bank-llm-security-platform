@@ -2,7 +2,7 @@ import request from './request'
 import { useMock, mockLogin } from '@/mock'
 
 /**
- * 用户登录（组员 B 业务后台）
+ * 用户登录（网关业务后台）
  * POST /api/auth/login
  * 请求体: { username, password }
  * 响应:   { code, data: { token, user: { username, role, dataLevel } }, msg }

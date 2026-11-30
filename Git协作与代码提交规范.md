@@ -1,18 +1,18 @@
 # Git 协作与代码提交规范
 
-> 适用项目：链安智御 —— 面向银行大模型生产应用的全链路安全管控平台（三人比赛项目）  
-> 适用对象：全体组员  
+> 适用项目：链安智御 —— 面向银行大模型生产应用的全链路安全管控平台  
+> 适用对象：全体贡献者  
 > 目标：统一分支、提交、合并流程，避免冲突和误操作，保证代码可回溯、可评审。
 
 ---
 
 ## 1. 仓库与权限约定
 
-- 仓库默认设为 **Private（私有）**，仅组员可见；比赛结束后如需公开再修改。
-- 三名组员均添加为协作者：GitHub 仓库页面 → **Settings → Collaborators → Add people**，输入队友的 GitHub 用户名。
+- 仓库默认设为 **Private（私有）**，仅协作者可见；如需公开再修改。
+- 所有协作者均需添加到仓库：GitHub 仓库页面 → **Settings → Collaborators → Add people**，输入协作者的 GitHub 用户名。
 - `main` 是唯一长期分支，开启分支保护（Settings → Branches → Add branch ruleset / rule）：
   - Require a pull request before merging（必须通过 PR 合并）
-  - Require approvals = 1（至少 1 名组员评审）
+  - Require approvals = 1（至少 1 名协作者评审）
   - 禁止直接 push 到 main
 
 ---
@@ -106,7 +106,7 @@ git push -u origin feature/xxx
 
 - PR 标题与提交信息格式一致，例如 `feat(chain): 新增合规策略合约`
 - 描述写清：**改了什么 / 为什么改 / 怎么验证**
-- 指派 1 名组员 review，通过后再合并到 `main`
+- 指派 1 名协作者 review，通过后再合并到 `main`
 - 合并后删除远程分支（GitHub 会提示）
 
 ### 4.4 同步最新代码
@@ -116,7 +116,7 @@ git fetch origin
 git rebase origin/main              # 或 git merge origin/main
 ```
 
-如果产生冲突，先与涉及组员沟通，再解决冲突，不要单方面覆盖对方逻辑。
+如果产生冲突，先与涉及协作者沟通，再解决冲突，不要单方面覆盖对方逻辑。
 
 ---
 

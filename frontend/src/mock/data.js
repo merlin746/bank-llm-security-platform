@@ -1,5 +1,5 @@
 // ============================================================
-// 前端 Mock 数据：后端（Go 网关 / 组员 A 审计 / 组员 C AI）未就绪时，
+// 前端 Mock 数据：后端（Go 网关 / 链上审计 / AI 服务）未就绪时，
 // 前端可用本文件独立演示三个页面。联调时把 .env.development 的
 // VITE_USE_MOCK 改为 false，即切换到真实 API。
 // ============================================================
@@ -18,7 +18,7 @@ function reqId() {
   return `req-${seq}`
 }
 
-// ---------------- 登录（组员 B 业务后台） ----------------
+// ---------------- 登录（网关业务后台） ----------------
 export async function mockLogin({ username }) {
   await delay(300)
   return ok({
@@ -114,7 +114,7 @@ export async function mockAccessTest({ role = '普通柜员', dataLevel = 'L3', 
   })
 }
 
-// ---------------- 审计溯源（组员 A） ----------------
+// ---------------- 审计溯源（链上服务） ----------------
 export async function mockTopology() {
   await delay(300)
   return ok({
@@ -181,7 +181,7 @@ export async function mockHighRiskUsers() {
   ])
 }
 
-// ---------------- 业务后台 CRUD（组员 B） ----------------
+// ---------------- 业务后台 CRUD（网关） ----------------
 export async function mockUsers() {
   await delay(200)
   return ok([

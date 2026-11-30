@@ -1,4 +1,4 @@
-# 链安智御 · 前端（组员 B）
+# 链安智御 · 前端
 
 面向银行大模型生产应用的全链路安全管控平台 —— 前端可视化层。
 
@@ -18,11 +18,11 @@ frontend/
     ├── store/user.js         # 用户态（Pinia）
     ├── api/                  # 接口层（统一 axios + Mock 开关）
     │   ├── request.js        # axios 实例：拦截器 / 统一响应 / 401
-    │   ├── auth.js           # 登录（组员 B 后台）
-    │   ├── gateway.js        # 攻防测试（经网关 → 组员 A Redis + 组员 C AI）
-    │   ├── audit.js          # 审计拓扑/告警（组员 A）
+    │   ├── auth.js           # 登录（网关后台）
+    │   ├── gateway.js        # 攻防测试（经网关 → 链上策略 Redis + AI 服务）
+    │   ├── audit.js          # 审计拓扑/告警（链上服务）
     │   ├── stats.js          # 态势统计（Go 网关）
-    │   └── admin.js          # 用户/角色/数据分级 CRUD（组员 B 后台）
+    │   └── admin.js          # 用户/角色/数据分级 CRUD（网关后台）
     ├── mock/                 # 前端 Mock 数据（后端未就绪时）
     ├── layout/MainLayout.vue
     ├── components/           # BaseChart / StatCard / PipelineStages / HashTopology
@@ -42,29 +42,29 @@ npm run dev
 - **Mock 模式**（默认，`VITE_USE_MOCK=true`）：三个页面用本地假数据独立演示，无需任何后端。
 - **联调模式**：把 `.env.development` 的 `VITE_USE_MOCK` 改为 `false`，并将 Go 后端网关跑在 `127.0.0.1:8080`。
 
-## 与组员 A / C 的接口契约
+## 与链上服务 / AI 服务的接口契约
 
 后端统一响应格式：`{ code: 0, data: {...}, msg: 'ok' }`，`code === 0` 为成功。
 所有接口前缀为 `/api`（前端已通过 `vite proxy` 与 `request.js` 的 baseURL 处理）。
 
 | 页面 | 方法 / 路径 | 提供方 | 请求 | 响应 data |
 | --- | --- | --- | --- | --- |
-| 登录 | `POST /api/auth/login` | 组员 B 后台 | `{ username, password }` | `{ token, user:{username,role,dataLevel} }` |
-| 攻防测试（注入） | `POST /api/gateway/attack-test` | 组员 B 网关（转发组员 C + 组员 A） | `{ prompt }` | `{ requestId, prompt, verdict, totalLatencyMs, stages[] }` |
+| 登录 | `POST /api/auth/login` | 网关后台 | `{ username, password }` | `{ token, user:{username,role,dataLevel} }` |
+| 攻防测试（注入） | `POST /api/gateway/attack-test` | 网关（转发 AI 服务 + 链上策略） | `{ prompt }` | `{ requestId, prompt, verdict, totalLatencyMs, stages[] }` |
 | 攻防测试（越权） | `POST /api/gateway/access-test` | 同上 | `{ role, dataLevel, action }` | 同上 |
-| 态势总览 | `GET /api/stats/overview` | 组员 B 网关 | - | `{ totalRequests, blockedToday, blockRate, highRiskUsers }` |
-| 拦截趋势 | `GET /api/stats/trend` | 组员 B 网关 | - | `[{ time, blocked, passed }]` |
-| 风险分布 | `GET /api/stats/risk-distribution` | 组员 B 网关 | - | `[{ type, value }]` |
-| 高风险用户 | `GET /api/stats/high-risk-users` | 组员 B 网关 | - | `[{ name, role, riskScore, lastAction, level }]` |
-| 审计拓扑 | `GET /api/audit/topology` | 组员 A | - | `{ nodes[], edges[], chainStatus, alert }` |
-| 告警日志 | `GET /api/audit/alerts` | 组员 A | - | `[{ id, time, node, type, message }]` |
-| 用户列表 | `GET /api/users` | 组员 B 后台 | - | `[{ id, username, role, dataLevel }]` |
-| 用户详情 | `GET /api/users/:id` | 组员 B 后台 | - | `{ id, username, role, dataLevel }` |
-| 新增用户 | `POST /api/users` | 组员 B 后台 | `{ username, role, dataLevel, password? }` | 创建后的用户对象（`201`） |
-| 更新用户 | `PUT /api/users/:id` | 组员 B 后台 | `{ role?, dataLevel? }` | 更新后的用户对象 |
-| 删除用户 | `DELETE /api/users/:id` | 组员 B 后台 | - | `{ id, deleted }` |
-| 角色列表 | `GET /api/roles` | 组员 B 后台 | - | `[{ name, maxAccessLevel, chainRoleOrdinal }]` |
-| 数据分级 | `GET /api/data-levels` | 组员 B 后台 | - | `[{ level, desc, fields, rank }]` |
+| 态势总览 | `GET /api/stats/overview` | 网关 | - | `{ totalRequests, blockedToday, blockRate, highRiskUsers }` |
+| 拦截趋势 | `GET /api/stats/trend` | 网关 | - | `[{ time, blocked, passed }]` |
+| 风险分布 | `GET /api/stats/risk-distribution` | 网关 | - | `[{ type, value }]` |
+| 高风险用户 | `GET /api/stats/high-risk-users` | 网关 | - | `[{ name, role, riskScore, lastAction, level }]` |
+| 审计拓扑 | `GET /api/audit/topology` | 链上服务 | - | `{ nodes[], edges[], chainStatus, alert }` |
+| 告警日志 | `GET /api/audit/alerts` | 链上服务 | - | `[{ id, time, node, type, message }]` |
+| 用户列表 | `GET /api/users` | 网关后台 | - | `[{ id, username, role, dataLevel }]` |
+| 用户详情 | `GET /api/users/:id` | 网关后台 | - | `{ id, username, role, dataLevel }` |
+| 新增用户 | `POST /api/users` | 网关后台 | `{ username, role, dataLevel, password? }` | 创建后的用户对象（`201`） |
+| 更新用户 | `PUT /api/users/:id` | 网关后台 | `{ role?, dataLevel? }` | 更新后的用户对象 |
+| 删除用户 | `DELETE /api/users/:id` | 网关后台 | - | `{ id, deleted }` |
+| 角色列表 | `GET /api/roles` | 网关后台 | - | `[{ name, maxAccessLevel, chainRoleOrdinal }]` |
+| 数据分级 | `GET /api/data-levels` | 网关后台 | - | `[{ level, desc, fields, rank }]` |
 
 > 后端共暴露 28 条路由（`/api/v1` 12 条 + `/api` 16 条）。完整字段说明、业务校验规则与错误码
 > 见 [docs/API接口规范文档.md](../docs/API接口规范文档.md)。
@@ -99,7 +99,7 @@ npm run dev
 }
 ```
 
-> 前端只消费上述字段；组员 A / C 按此结构返回即可直接对接，前端无需改动。
+> 前端只消费上述字段；链上服务 / AI 服务按此结构返回即可直接对接，前端无需改动。
 
 ### 审计拓扑 `topology` 结构
 

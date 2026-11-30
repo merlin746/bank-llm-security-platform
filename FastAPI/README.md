@@ -57,7 +57,7 @@ python scripts/train_prompt_safety.py
 python scripts/train_risk_model.py
 ```
 
-> 训练脚本内置模拟 / 演示数据集，仅供快速启动流程；正式比赛请替换为真实标注数据与日志。
+> 训练脚本内置模拟 / 演示数据集，仅供快速启动流程；生产环境请替换为真实标注数据与日志。
 
 ### 4. 启动服务
 

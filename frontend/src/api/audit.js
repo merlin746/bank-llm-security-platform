@@ -2,7 +2,7 @@ import request from './request'
 import { useMock, mockTopology, mockAlerts } from '@/mock'
 
 /**
- * 审计溯源对账拓扑（组员 A 提供）
+ * 审计溯源对账拓扑（链上服务提供）
  * GET /api/audit/topology
  * 响应: {
  *   code, data: {
@@ -19,7 +19,7 @@ export function getTopology() {
 }
 
 /**
- * 告警日志列表（组员 A 提供）
+ * 告警日志列表（链上服务提供）
  * GET /api/audit/alerts
  * 响应: { code, data: [{ id, time, node, type, message }] }
  */

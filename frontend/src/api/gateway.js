@@ -3,7 +3,7 @@ import { useMock, mockAttackTest, mockAccessTest } from '@/mock'
 
 /**
  * 攻防测试 —— Prompt 注入/越狱攻击模拟
- * 由 Go 安全网关转发：组员 C 的 AI 输入检测 + 组员 A 的 Redis 权限校验。
+ * 由 Go 安全网关转发：AI 服务的输入检测 + 链上策略的 Redis 权限校验。
  * POST /api/gateway/attack-test
  * 请求体: { prompt: string }
  * 响应: {
