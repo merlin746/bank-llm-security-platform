@@ -14,7 +14,7 @@ interface Vm {
 /// @notice 链安智御合约测试的最小公共基类。
 ///
 /// @dev 本工程刻意不依赖 forge-std：
-///      1. 参赛环境可能无外网，`forge install` 会失败，自包含可保证测试随时可跑；
+///      1. 离线环境可能无外网，`forge install` 会失败，自包含可保证测试随时可跑；
 ///      2. 只声明测试真正用到的 cheatcode，避免因 Foundry 版本差异导致编译失败。
 ///      如需更完整的断言能力，可自行 `forge install foundry-rs/forge-std` 后改用 `Test`。
 abstract contract ChainWiseTestBase {

@@ -2,7 +2,7 @@ import request from './request'
 import { useMock, mockUsers, mockRoles, mockDataLevels } from '@/mock'
 
 /**
- * 业务后台 CRUD（组员 B）：用户 / 角色 / 数据分级配置
+ * 业务后台 CRUD：用户 / 角色 / 数据分级配置
  * 接口路径前缀统一为 /api
  */
 

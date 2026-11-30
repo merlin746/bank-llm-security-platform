@@ -1,19 +1,24 @@
- server:
-   port: 8080
-   mode: debug  # debug | release | test
- 
- redis:
-   addr: "localhost:6379"
-   password: ""
-   db: 0
-   policy_cache_ttl_seconds: 60
- 
- rabbitmq:
-   url: "amqp://guest:guest@localhost:5672/"
-   exchange: "chainwise.reconciliation"
-   queue: "node.hash.submit"
-   routing_key: "hash.submit"
- 
+server:
+  port: 8080
+  mode: debug  # debug | release | test
+
+# 链下审计数据库（纯 Go SQLite，无需 CGO；迁移 PostgreSQL 时只改 dsn）
+database:
+  dsn: "file:chainwise.db?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+  max_open_conns: 1  # SQLite 单文件写锁，串行化写；PostgreSQL 应调到 10~20
+
+redis:
+  addr: "localhost:6379"
+  password: ""
+  db: 0
+  policy_cache_ttl_seconds: 60
+
+rabbitmq:
+  url: "amqp://guest:guest@localhost:5672/"
+  exchange: "chainwise.reconciliation"
+  queue: "node.hash.submit"
+  routing_key: "hash.submit"
+
 fisco:
   chain_id: 1
   group_id: 1

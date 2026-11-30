@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/chainwise/backend/internal/config"
 	"github.com/chainwise/backend/internal/mq"
+	"github.com/chainwise/backend/internal/store"
 )
 
 // ==================== 测试公共脚手架 ====================
@@ -28,10 +31,38 @@ func newTestEngine(t *testing.T) *gin.Engine {
 
 	demoUsers.reset()
 
-	h := NewHandler(nil, nil, nil, nil, (*mq.MQClient)(nil), "http://127.0.0.1:8000")
+	h := NewHandler(nil, nil, nil, nil, (*mq.MQClient)(nil), nil, "http://127.0.0.1:8000")
 	r := gin.New()
 	h.RegisterRoutes(r)
 	return r
+}
+
+// newTestEngineWithStore 构造一个挂了临时审计数据库的引擎。
+//
+// 与 newTestEngine 的差别只在 db 非 nil：用于覆盖"数据库可用"的分支
+// （审计写入、审计列表读库、态势统计实时聚合）。数据库用 t.TempDir() 隔离，
+// 每个用例独立，互不干扰。
+func newTestEngineWithStore(t *testing.T) (*gin.Engine, *store.Store) {
+	t.Helper()
+
+	demoUsers.reset()
+
+	dsn := filepath.ToSlash(filepath.Join(t.TempDir(), "audit.db")) +
+		"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+	db, err := store.New(&config.DatabaseConfig{DSN: dsn, MaxOpenConns: 1})
+	if err != nil {
+		t.Fatalf("open test store failed: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := db.Close(); cerr != nil {
+			t.Errorf("close test store failed: %v", cerr)
+		}
+	})
+
+	h := NewHandler(nil, nil, nil, nil, (*mq.MQClient)(nil), db, "http://127.0.0.1:8000")
+	r := gin.New()
+	h.RegisterRoutes(r)
+	return r, db
 }
 
 // apiResponse 对应 model.APIResponse 的统一响应结构。

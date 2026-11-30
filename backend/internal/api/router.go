@@ -6,6 +6,7 @@ import (
 	"github.com/chainwise/backend/internal/cache"
 	"github.com/chainwise/backend/internal/contract"
 	"github.com/chainwise/backend/internal/mq"
+	"github.com/chainwise/backend/internal/store"
 )
 
 type Handler struct {
@@ -14,7 +15,9 @@ type Handler struct {
 	complianceClient *contract.CompliancePolicyClient
 	reconClient      *contract.NodeReconciliationClient
 	mqClient         *mq.MQClient
-	aiBaseURL        string
+	// db 是链下审计数据库；为 nil 表示数据库不可用，相关接口回退到桩数据。
+	db        *store.Store
+	aiBaseURL string
 }
 
 func NewHandler(
@@ -23,6 +26,7 @@ func NewHandler(
 	complianceClient *contract.CompliancePolicyClient,
 	reconClient *contract.NodeReconciliationClient,
 	mqClient *mq.MQClient,
+	db *store.Store,
 	aiBaseURL string,
 ) *Handler {
 	return &Handler{
@@ -31,6 +35,7 @@ func NewHandler(
 		complianceClient: complianceClient,
 		reconClient:      reconClient,
 		mqClient:         mqClient,
+		db:               db,
 		aiBaseURL:        aiBaseURL,
 	}
 }

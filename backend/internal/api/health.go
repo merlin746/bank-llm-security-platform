@@ -23,5 +23,14 @@ func (h *Handler) Health(c *gin.Context) {
 		}
 	}
 
+	// 检查链下审计数据库连通性（未配置时不出现在响应里，与 redis 的处理一致）
+	if h.db != nil {
+		if err := h.db.Ping(); err != nil {
+			status["database"] = "disconnected"
+		} else {
+			status["database"] = "connected"
+		}
+	}
+
 	c.JSON(http.StatusOK, model.Success(status))
 }

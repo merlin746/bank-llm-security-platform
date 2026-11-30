@@ -2,7 +2,7 @@
   "name": "chain-safe-frontend",
   "version": "0.1.0",
   "private": true,
-  "description": "链安智御 —— 面向银行大模型生产应用的全链路安全管控平台 · 前端（组员 B）",
+  "description": "链安智御 —— 面向银行大模型生产应用的全链路安全管控平台 · 前端",
   "type": "module",
   "scripts": {
     "dev": "vite",

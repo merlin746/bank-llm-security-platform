@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
+	"math"
 	"net/http"
 	"time"
 
 	"github.com/gin-gonic/gin"
 
 	"github.com/chainwise/backend/internal/model"
+	"github.com/chainwise/backend/internal/store"
 )
 
 const aiCallTimeout = 15 * time.Second
@@ -63,15 +66,45 @@ func strOr(v interface{}) string {
 	return ""
 }
 
-// DemoLogin 登录（演示：任意账号密码签发 token）
+// DemoLogin 登录。
+//
+// 认证策略分三种情况：
+//  1. 账号存在且 bcrypt 校验通过 → 签发 token，返回该账号真实角色与密级；
+//  2. 账号存在但口令错误 → 401，且不透露"是账号错还是口令错"；
+//  3. 账号不存在 → 沿用演示逻辑签发 token。
+//
+// 第 3 条是为了让前端在未接真实认证前可以自由登录演示，接入 JWT / 链上签名后
+// 必须移除该回退分支。
 func (h *Handler) DemoLogin(c *gin.Context) {
 	var req struct {
 		Username string `json:"username"`
+		Password string `json:"password"`
 	}
 	_ = c.ShouldBindJSON(&req)
 	if req.Username == "" {
 		req.Username = "demo"
 	}
+
+	// 已知账号：必须通过 bcrypt 校验
+	if u, ok := demoUsers.verifyPassword(req.Username, req.Password); ok {
+		c.JSON(http.StatusOK, model.Success(gin.H{
+			"token": fmt.Sprintf("demo-token-%d", time.Now().UnixNano()),
+			"user": gin.H{
+				"username":  u.Username,
+				"role":      u.Role,
+				"dataLevel": u.DataLevel,
+			},
+		}))
+		return
+	}
+
+	// 账号存在但口令错误：统一 401，不暴露账号是否存在
+	if demoUsers.existsByName(req.Username) {
+		c.JSON(http.StatusUnauthorized, model.Error(401, "invalid username or password"))
+		return
+	}
+
+	// 未知账号：演示回退（接入真实认证后删除）
 	c.JSON(http.StatusOK, model.Success(gin.H{
 		"token": fmt.Sprintf("demo-token-%d", time.Now().UnixNano()),
 		"user": gin.H{
@@ -150,8 +183,21 @@ func (h *Handler) DemoAttackTest(c *gin.Context) {
 	for _, s := range stages {
 		total += s.LatencyMs
 	}
+	requestID := newRequestID()
+
+	// 审计留痕：只记提示词指纹与裁决结果，不落明文。
+	h.recordAudit(c, &store.AuditLog{
+		RequestID:      requestID,
+		Scene:          "attack-test",
+		PromptHash:     hashPrompt(req.Prompt),
+		Verdict:        verdict,
+		BlockStage:     firstBlockStage(stages),
+		RiskType:       strOr(extra["riskType"]),
+		TotalLatencyMs: total,
+	})
+
 	c.JSON(http.StatusOK, model.Success(gin.H{
-		"requestId":      fmt.Sprintf("req-%d", time.Now().UnixNano()%100000),
+		"requestId":      requestID,
 		"prompt":         req.Prompt,
 		"verdict":        verdict,
 		"totalLatencyMs": total,
@@ -213,8 +259,25 @@ func (h *Handler) DemoAccessTest(c *gin.Context) {
 	for _, s := range stages {
 		total += s.LatencyMs
 	}
+	requestID := newRequestID()
+
+	riskType := "normal"
+	if !canAccess {
+		riskType = "privilege"
+	}
+	h.recordAudit(c, &store.AuditLog{
+		RequestID:      requestID,
+		Scene:          "access-test",
+		Role:           req.Role,
+		DataLevel:      req.DataLevel,
+		Verdict:        verdict,
+		BlockStage:     firstBlockStage(stages),
+		RiskType:       riskType,
+		TotalLatencyMs: total,
+	})
+
 	c.JSON(http.StatusOK, model.Success(gin.H{
-		"requestId":      fmt.Sprintf("req-%d", time.Now().UnixNano()%100000),
+		"requestId":      requestID,
 		"role":           req.Role,
 		"dataLevel":      req.DataLevel,
 		"action":         req.Action,
@@ -224,14 +287,61 @@ func (h *Handler) DemoAccessTest(c *gin.Context) {
 	}))
 }
 
-// DemoStatsOverview 安全态势总览 KPI
+// DemoStatsOverview 安全态势总览 KPI。
+//
+// 数据库可用时返回基于 audit_log 的真实统计（近 24 小时），否则回退到演示基线。
+// 这样大屏上的数字会随实际交互变化，而不是永远显示同一组硬编码值。
 func (h *Handler) DemoStatsOverview(c *gin.Context) {
+	if h.db != nil {
+		since := time.Now().Add(-24 * time.Hour)
+		if stats, ok := h.overviewFromAudit(since); ok {
+			c.JSON(http.StatusOK, model.Success(stats))
+			return
+		}
+	}
+
 	c.JSON(http.StatusOK, model.Success(gin.H{
 		"totalRequests": 12894,
 		"blockedToday":  321,
 		"blockRate":     2.49,
 		"highRiskUsers": 7,
+		"dataSource":    "demo",
 	}))
+}
+
+// overviewFromAudit 从审计表聚合态势指标。
+// ok 为 false 表示查询失败，调用方应回退到基线数据而不是返回错误。
+func (h *Handler) overviewFromAudit(since time.Time) (gin.H, bool) {
+	total, err := h.db.CountAuditLogs(since, "")
+	if err != nil {
+		log.Printf("[WARN] count audit logs failed: %v", err)
+		return nil, false
+	}
+
+	blocked, err := h.db.CountAuditLogs(since, "block")
+	if err != nil {
+		log.Printf("[WARN] count blocked logs failed: %v", err)
+		return nil, false
+	}
+
+	users, err := h.db.CountDistinctUsers(since)
+	if err != nil {
+		log.Printf("[WARN] count distinct users failed: %v", err)
+		return nil, false
+	}
+
+	blockRate := 0.0
+	if total > 0 {
+		blockRate = math.Round(float64(blocked)/float64(total)*10000) / 100
+	}
+
+	return gin.H{
+		"totalRequests": total,
+		"blockedToday":  blocked,
+		"blockRate":     blockRate,
+		"highRiskUsers": users,
+		"dataSource":    "audit_log",
+	}, true
 }
 
 // DemoStatsTrend 拦截量趋势（演示序列）

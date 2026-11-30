@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/gin-gonic/gin"
+	"golang.org/x/crypto/bcrypt"
 
 	"github.com/chainwise/backend/internal/model"
 )
@@ -34,8 +35,50 @@ type demoUser struct {
 	Role      string `json:"role"`
 	DataLevel string `json:"dataLevel"`
 
-	// password 仅内部保存，不参与 JSON 序列化。
-	password string
+	// passwordHash 是 bcrypt 哈希，永不出现在响应里。
+	// 字段刻意不导出：encoding/json 天然跳过未导出字段，从结构上杜绝口令泄露，
+	// 而不是依赖某人记得给字段加 `json:"-"`。
+	passwordHash string
+}
+
+// bcryptCost 是 bcrypt 的计算强度。
+//
+// cost 10 在普通机器上约 60ms：足以把离线爆破的单次尝试成本抬高几个数量级，
+// 又不会让登录明显变慢。调高到 12 需要重新评估登录接口的 P99。
+const bcryptCost = 10
+
+// demoSeedUsers 是内置演示账号，只存 bcrypt 哈希，源码中不保留明文口令。
+//
+// 对应口令（仅本地演示）：admin/admin、risk_01/risk_01、teller_01/teller_01。
+// 生产环境应由初始化流程从密钥管理系统注入，并强制首次登录改密。
+var demoSeedUsers = []demoUser{
+	{
+		ID: 1, Username: "admin", Role: "管理员", DataLevel: "L4",
+		passwordHash: "$2a$10$Bq3w/j6IY27VgBfUsrcWZ.FXNm9BZnEhzmNy96OG7kqvEILf0fq8q",
+	},
+	{
+		ID: 2, Username: "risk_01", Role: "风控审核员", DataLevel: "L3",
+		passwordHash: "$2a$10$C9xaVJ3LxPMuYbxddi6RXeIiHGHjyC3lATYfs.vAO/rlAfwJ8tfgK",
+	},
+	{
+		ID: 3, Username: "teller_01", Role: "普通柜员", DataLevel: "L2",
+		passwordHash: "$2a$10$X1u0ik0AtD.J0XkHuMHaPO0.vygUjnrRX7TDZieikkzz.in/tWJj6",
+	},
+}
+
+// hashPassword 生成 bcrypt 哈希。
+//
+// 空口令返回空串而不是哈希：空串表示"该账号未设置口令"，登录时直接判定失败。
+// 若把空口令也哈希，"" 会成为一个可用的登录口令，那是更糟的结果。
+func hashPassword(password string) (string, error) {
+	if password == "" {
+		return "", nil
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcryptCost)
+	if err != nil {
+		return "", err
+	}
+	return string(hash), nil
 }
 
 // 合法的角色与密级取值。与链上 AccessControl 合约的 Role / DataLevel 枚举对应：
@@ -87,12 +130,12 @@ func (s *userStore) reset() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.users = []*demoUser{
-		{ID: 1, Username: "admin", Role: "管理员", DataLevel: "L4", password: "admin"},
-		{ID: 2, Username: "risk_01", Role: "风控审核员", DataLevel: "L3", password: "risk_01"},
-		{ID: 3, Username: "teller_01", Role: "普通柜员", DataLevel: "L2", password: "teller_01"},
+	s.users = make([]*demoUser, 0, len(demoSeedUsers))
+	for i := range demoSeedUsers {
+		u := demoSeedUsers[i] // 值拷贝，避免多个 store 共享同一个指针
+		s.users = append(s.users, &u)
 	}
-	s.nextID = 4
+	s.nextID = len(s.users) + 1
 }
 
 func (s *userStore) list() []*demoUser {
@@ -128,20 +171,53 @@ func (s *userStore) existsByName(username string) bool {
 	return false
 }
 
-func (s *userStore) create(username, role, dataLevel, password string) *demoUser {
+func (s *userStore) create(username, role, dataLevel, password string) (*demoUser, error) {
+	// 先算哈希再拿锁：bcrypt 约 60ms，持锁计算会阻塞所有其它请求。
+	hash, err := hashPassword(password)
+	if err != nil {
+		return nil, err
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	u := &demoUser{
-		ID:        s.nextID,
-		Username:  username,
-		Role:      role,
-		DataLevel: dataLevel,
-		password:  password,
+		ID:           s.nextID,
+		Username:     username,
+		Role:         role,
+		DataLevel:    dataLevel,
+		passwordHash: hash,
 	}
 	s.nextID++
 	s.users = append(s.users, u)
-	return u
+	return u, nil
+}
+
+// verifyPassword 校验用户名与口令。
+//
+// 账号不存在与口令错误返回同样的结果，调用方对外也只返回统一的 401：
+// 区分这两种情况会让攻击者能枚举出哪些账号真实存在。
+//
+// 未设置口令的账号（passwordHash 为空）一律判定失败，不允许空口令登录。
+func (s *userStore) verifyPassword(username, password string) (*demoUser, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	for _, u := range s.users {
+		if u.Username != username {
+			continue
+		}
+		if u.passwordHash == "" || password == "" {
+			return nil, false
+		}
+		if err := bcrypt.CompareHashAndPassword(
+			[]byte(u.passwordHash), []byte(password),
+		); err != nil {
+			return nil, false
+		}
+		return u, true
+	}
+	return nil, false
 }
 
 func (s *userStore) update(id int, role, dataLevel string) (*demoUser, bool) {
@@ -264,7 +340,11 @@ func (h *Handler) DemoCreateUser(c *gin.Context) {
 	}
 
 	// TODO(contract): 接入 FISCO BCOS Go-SDK 后改为调用 AccessControl.registerUser
-	u := demoUsers.create(req.Username, req.Role, req.DataLevel, req.Password)
+	u, err := demoUsers.create(req.Username, req.Role, req.DataLevel, req.Password)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, model.Error(500, "failed to store credential"))
+		return
+	}
 	c.JSON(http.StatusCreated, model.Success(u))
 }
 

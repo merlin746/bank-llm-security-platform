@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -17,11 +18,35 @@ import (
 	"github.com/chainwise/backend/internal/cache"
 	"github.com/chainwise/backend/internal/config"
 	"github.com/chainwise/backend/internal/contract"
+	"github.com/chainwise/backend/internal/middleware"
 	"github.com/chainwise/backend/internal/mq"
+	"github.com/chainwise/backend/internal/store"
+)
+
+const (
+	// shutdownGraceTimeout 是优雅关闭的等待上限。
+	//
+	// 必须不小于主链路最长在途请求的耗时：AI 代理超时为 15s（见 internal/api/ai.go），
+	// 因此这里留 20s 余量。若该值小于在途请求耗时，关闭时必然掐断正在等 AI 的请求。
+	shutdownGraceTimeout = 20 * time.Second
+
+	// HTTP 基础超时。原实现未设置任何超时，慢连接可长期占住 goroutine 与连接数。
+	readHeaderTimeout = 5 * time.Second
+	readTimeout       = 15 * time.Second
+	writeTimeout      = 30 * time.Second
+	idleTimeout       = 60 * time.Second
 )
 
 func main() {
-	// 加载配置
+	if err := run(); err != nil {
+		log.Printf("[ERROR] %v", err)
+		// os.Exit 会跳过所有 defer，所以业务逻辑全部放在 run() 里，
+		// 保证数据库 / Redis / MQ 的连接在退出前都能正常关闭。
+		os.Exit(1)
+	}
+}
+
+func run() error {
 	cfgPath := "config.yaml"
 	if len(os.Args) > 1 {
 		cfgPath = os.Args[1]
@@ -29,11 +54,25 @@ func main() {
 
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
-		log.Fatalf("failed to load config: %v", err)
+		return fmt.Errorf("load config failed: %w", err)
 	}
 
-	// 设置 Gin 模式
 	gin.SetMode(cfg.Server.Mode)
+
+	// 链下审计数据库：不可用时降级为"无审计模式"，主链路照常提供服务。
+	var db *store.Store
+	db, err = store.New(&cfg.Database)
+	if err != nil {
+		log.Printf("[WARN] database init failed: %v, audit log disabled", err)
+		db = nil
+	} else {
+		defer func() {
+			if cerr := db.Close(); cerr != nil {
+				log.Printf("[WARN] close database failed: %v", cerr)
+			}
+		}()
+		log.Println("[INFO] database connected (audit log enabled)")
+	}
 
 	// 初始化 Redis 缓存
 	cacheClient, err := cache.New(&cfg.Redis)
@@ -73,48 +112,88 @@ func main() {
 		}
 	}
 
+	// 后台消费者用一个可取消的根 context 统一管理生命周期，
+	// 关闭时先取消它，让消费者把手上的消息处理完再退出。
+	backgroundCtx, stopBackground := context.WithCancel(context.Background())
+	defer stopBackground()
+
 	// 启动 MQ 消费服务（异步对账）
 	if mqClient != nil {
-		ctx := context.Background()
-		handler := createHashSubmitHandler(reconClient, cacheClient)
-		if err := mqClient.Consume(ctx, cfg.RabbitMQ.Queue, handler); err != nil {
+		msgHandler := createHashSubmitHandler(reconClient, cacheClient)
+		if err := mqClient.Consume(backgroundCtx, cfg.RabbitMQ.Queue, msgHandler); err != nil {
 			log.Printf("[WARN] mq consumer start failed: %v", err)
 		} else {
 			log.Println("[INFO] mq consumer started")
 		}
 	}
 
-	// 注册路由
-	r := gin.Default()
-	handler := api.NewHandler(cacheClient, accessCtrlClient, complianceClient, reconClient, mqClient, cfg.AI.BaseURL)
+	// 注册路由与中间件
+	r := gin.New()
+	r.Use(gin.Recovery())
+	r.Use(middleware.RequestID(), middleware.AccessLog())
+
+	handler := api.NewHandler(
+		cacheClient, accessCtrlClient, complianceClient, reconClient, mqClient, db, cfg.AI.BaseURL,
+	)
 	handler.RegisterRoutes(r)
 
-	// 启动 HTTP 服务
 	srv := &http.Server{
-		Addr:    fmt.Sprintf(":%d", cfg.Server.Port),
-		Handler: r,
+		Addr:              fmt.Sprintf(":%d", cfg.Server.Port),
+		Handler:           r,
+		ReadHeaderTimeout: readHeaderTimeout,
+		ReadTimeout:       readTimeout,
+		WriteTimeout:      writeTimeout,
+		IdleTimeout:       idleTimeout,
 	}
 
-	// 优雅关闭
+	// NotifyContext 把信号与 context 打通：Ctrl+C 发 SIGINT，docker stop / k8s 发 SIGTERM。
+	signalCtx, stopSignals := signal.NotifyContext(
+		context.Background(), os.Interrupt, syscall.SIGTERM,
+	)
+	defer stopSignals()
+
+	serveErr := make(chan error, 1)
 	go func() {
-		quit := make(chan os.Signal, 1)
-		signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-		<-quit
-		log.Println("[INFO] shutting down server...")
-
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-
-		if err := srv.Shutdown(ctx); err != nil {
-			log.Fatalf("server forced to shutdown: %v", err)
-		}
-		log.Println("[INFO] server stopped")
+		serveErr <- srv.ListenAndServe()
 	}()
 
 	log.Printf("[INFO] chainwise backend starting on :%d", cfg.Server.Port)
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		log.Fatalf("server error: %v", err)
+
+	select {
+	case err := <-serveErr:
+		// 启动失败（端口占用等）：直接返回错误，defer 会关闭各连接。
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return fmt.Errorf("http server error: %w", err)
+		}
+		return nil
+	case <-signalCtx.Done():
+		log.Println("[INFO] shutdown signal received, draining in-flight requests...")
 	}
+
+	// 第一步：停止接收新连接，等待在途请求完成。
+	// 这里用 log.Printf 而不是 log.Fatalf —— Fatalf 内部调用 os.Exit，
+	// 会跳过所有 defer，导致数据库与 MQ 连接被硬断。
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownGraceTimeout)
+	defer cancel()
+
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Printf("[WARN] http server did not drain within %s: %v", shutdownGraceTimeout, err)
+	} else {
+		log.Println("[INFO] http server stopped")
+	}
+
+	// 第二步：HTTP 停完再停消费者，避免"正在写库 / 写链"的消息被中途打断。
+	stopBackground()
+	if mqClient != nil {
+		if err := mqClient.WaitConsumer(shutdownGraceTimeout); err != nil {
+			log.Printf("[WARN] mq consumer did not stop within %s: %v", shutdownGraceTimeout, err)
+		} else {
+			log.Println("[INFO] mq consumer stopped")
+		}
+	}
+
+	log.Println("[INFO] shutdown complete")
+	return nil
 }
 
 // createHashSubmitHandler 创建 MQ 消息处理器：消费 Hash 提交消息并调用合约上链
@@ -122,7 +201,9 @@ func createHashSubmitHandler(reconClient *contract.NodeReconciliationClient, cac
 	return func(ctx context.Context, body []byte) error {
 		var msg mq.HashSubmitMessage
 		if err := json.Unmarshal(body, &msg); err != nil {
-			return fmt.Errorf("unmarshal hash submit message failed: %w", err)
+			// 消息体无法解析属于永久性错误，重试多少次都不会成功，
+			// 因此返回一个不可重试的包装错误，由消费者直接转入死信队列。
+			return mq.Permanent(fmt.Errorf("unmarshal hash submit message failed: %w", err))
 		}
 
 		log.Printf("[MQ] processing hash submit: request=%s nodeType=%d", msg.RequestID, msg.NodeType)
