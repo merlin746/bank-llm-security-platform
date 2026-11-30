@@ -47,6 +47,11 @@ Desktop.ini
 tmp/
 temp/
 
+# ---- 链下审计数据库（SQLite 运行时产物，禁止提交） ----
+*.db
+*.db-wal
+*.db-shm
+
 # ---- FastAPI 模型产物 / 训练输出（不提交） ----
 FastAPI/adapters/
 FastAPI/models/

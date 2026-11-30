@@ -1,13 +1,32 @@
 package api
 
 import (
+	"log"
 	"net/http"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
 
 	"github.com/chainwise/backend/internal/model"
+	"github.com/chainwise/backend/internal/store"
 )
+
+// normalizePagination 归一化分页参数。
+//
+// 必须做这层防护：limit 来自查询串，若为 0 则 offset/limit 会触发除零 panic，
+// 直接打挂请求（原实现在此处有该隐患）。
+func normalizePagination(offset, limit int) (int, int) {
+	if offset < 0 {
+		offset = 0
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	return offset, limit
+}
 
 // GetAnomalyStats 获取异常统计信息（对账拓扑图数据源）
 func (h *Handler) GetAnomalyStats(c *gin.Context) {
@@ -19,18 +38,45 @@ func (h *Handler) GetAnomalyStats(c *gin.Context) {
 	c.JSON(http.StatusOK, model.Success(stats))
 }
 
-// GetRequestList 分页查询请求列表（审计溯源列表）
+// GetRequestList 分页查询请求列表（审计溯源列表）。
+//
+// 数据来源优先级：链下审计库（真实调用记录） → 合约客户端（当前为桩数据）。
+// 支持 username / verdict / scene 三个过滤条件，均由数据库索引支撑。
 func (h *Handler) GetRequestList(c *gin.Context) {
 	offset, _ := strconv.Atoi(c.DefaultQuery("offset", "0"))
 	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "20"))
+	offset, limit = normalizePagination(offset, limit)
 
+	if h.db != nil {
+		filter := store.AuditFilter{
+			Username: c.Query("username"),
+			Verdict:  c.Query("verdict"),
+			Scene:    c.Query("scene"),
+		}
+
+		items, total, err := h.db.ListAuditLogs(filter, offset, limit)
+		if err != nil {
+			log.Printf("[WARN] list audit logs failed: %v", err)
+			c.JSON(http.StatusInternalServerError, model.Error(500, "failed to query audit logs"))
+			return
+		}
+
+		c.JSON(http.StatusOK, model.Success(model.PageResponse{
+			Items: items,
+			Total: total,
+			Page:  offset/limit + 1,
+			Size:  limit,
+		}))
+		return
+	}
+
+	// 降级：数据库不可用时回退到合约客户端
 	ids, total, err := h.reconClient.GetRequestIDs(offset, limit)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, model.Error(500, "failed to get request list"))
 		return
 	}
 
-	// 获取每个请求的详细信息
 	items := make([]*model.ReconciliationResult, 0, len(ids))
 	for _, id := range ids {
 		result, err := h.reconClient.GetReconciliationResult(id)
@@ -48,9 +94,27 @@ func (h *Handler) GetRequestList(c *gin.Context) {
 	}))
 }
 
-// GetRequestDetail 获取单个请求的对账详情（溯源拓扑图数据源）
+// GetRequestDetail 获取单个请求的详情（溯源拓扑图数据源）。
+//
+// 数据库里有审计记录时返回 { audit, reconciliation }；否则回退到仅返回
+// reconciliation，保持既有契约不破坏。
 func (h *Handler) GetRequestDetail(c *gin.Context) {
 	requestID := c.Param("requestId")
+
+	if h.db != nil {
+		entry, err := h.db.GetAuditLog(requestID)
+		if err != nil {
+			log.Printf("[WARN] get audit log failed: request_id=%s err=%v", requestID, err)
+		}
+		if entry != nil {
+			payload := gin.H{"audit": entry}
+			if result, rerr := h.reconClient.GetReconciliationResult(requestID); rerr == nil {
+				payload["reconciliation"] = result
+			}
+			c.JSON(http.StatusOK, model.Success(payload))
+			return
+		}
+	}
 
 	result, err := h.reconClient.GetReconciliationResult(requestID)
 	if err != nil {
@@ -58,12 +122,8 @@ func (h *Handler) GetRequestDetail(c *gin.Context) {
 		return
 	}
 
-	// 同时返回原始节点 Hash 记录
-	// record, _ := h.reconClient.GetRequestRecord(requestID)
-
 	c.JSON(http.StatusOK, model.Success(gin.H{
 		"reconciliation": result,
-		// "record": record,
 	}))
 }
 
