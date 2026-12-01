@@ -68,24 +68,21 @@ func strOr(v interface{}) string {
 
 // DemoLogin 登录。
 //
-// 认证策略分三种情况：
+// 认证策略只有两条：
 //  1. 账号存在且 bcrypt 校验通过 → 签发 token，返回该账号真实角色与密级；
-//  2. 账号存在但口令错误 → 401，且不透露"是账号错还是口令错"；
-//  3. 账号不存在 → 沿用演示逻辑签发 token。
+//  2. 其余情况（账号不存在 / 口令错误 / 账号未设置口令）→ 统一 401，且不透露
+//     "是账号错还是口令错"，避免被用来枚举账号。
 //
-// 第 3 条是为了让前端在未接真实认证前可以自由登录演示，接入 JWT / 链上签名后
-// 必须移除该回退分支。
+// 这里刻意不再保留"未知账号也签发 token"的演示回退：那是一条真实的认证绕过，
+// 任何人构造一个用户名就能拿到合法 token。演示需要的账号由启动流程按
+// demo.password（未配置时用一次性随机口令）注入，见 SeedDemoPassword。
 func (h *Handler) DemoLogin(c *gin.Context) {
 	var req struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
 	_ = c.ShouldBindJSON(&req)
-	if req.Username == "" {
-		req.Username = "demo"
-	}
 
-	// 已知账号：必须通过 bcrypt 校验
 	if u, ok := demoUsers.verifyPassword(req.Username, req.Password); ok {
 		c.JSON(http.StatusOK, model.Success(gin.H{
 			"token": fmt.Sprintf("demo-token-%d", time.Now().UnixNano()),
@@ -98,21 +95,7 @@ func (h *Handler) DemoLogin(c *gin.Context) {
 		return
 	}
 
-	// 账号存在但口令错误：统一 401，不暴露账号是否存在
-	if demoUsers.existsByName(req.Username) {
-		c.JSON(http.StatusUnauthorized, model.Error(401, "invalid username or password"))
-		return
-	}
-
-	// 未知账号：演示回退（接入真实认证后删除）
-	c.JSON(http.StatusOK, model.Success(gin.H{
-		"token": fmt.Sprintf("demo-token-%d", time.Now().UnixNano()),
-		"user": gin.H{
-			"username":  req.Username,
-			"role":      "风控审核员",
-			"dataLevel": "L3",
-		},
-	}))
+	c.JSON(http.StatusUnauthorized, model.Error(401, "invalid username or password"))
 }
 
 // DemoAttackTest Prompt 注入攻防测试：真实调用 FastAPI 输入检测

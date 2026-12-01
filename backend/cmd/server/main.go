@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -58,6 +59,11 @@ func run() error {
 	}
 
 	gin.SetMode(cfg.Server.Mode)
+
+	// 演示账号口令：仓库不保存明文口令，未配置时生成一次性随机口令并打印到启动日志。
+	if err := seedDemoAccounts(cfg.Demo.Password); err != nil {
+		return fmt.Errorf("seed demo password failed: %w", err)
+	}
 
 	// 链下审计数据库：不可用时降级为"无审计模式"，主链路照常提供服务。
 	var db *store.Store
@@ -194,6 +200,46 @@ func run() error {
 
 	log.Println("[INFO] shutdown complete")
 	return nil
+}
+
+// seedDemoAccounts 为内置演示账号设置本次运行的口令。
+//
+// 口令来源优先级：demo.password（config.yaml，可被 CHAINWISE_DEMO_PASSWORD 覆盖）
+// > 一次性随机口令。随机口令只打印到启动日志，因此仓库里既没有明文口令，也不存在
+// "clone 下来就能直接登录"的固定哈希。
+func seedDemoAccounts(configured string) error {
+	if configured != "" {
+		if err := api.SeedDemoPassword(configured); err != nil {
+			return err
+		}
+		log.Println("[INFO] 演示账号口令来自配置（不在日志中输出）")
+		return nil
+	}
+
+	password := randomPassword(12)
+	if err := api.SeedDemoPassword(password); err != nil {
+		return err
+	}
+	log.Printf("[WARN] demo.password 未配置，本次运行使用随机口令（每次启动都会变）：")
+	log.Printf("[WARN]   admin / risk_01 / teller_01  口令 = %s", password)
+	return nil
+}
+
+// randomPassword 生成指定长度的随机口令。
+//
+// 字符集刻意去掉 0/O/1/l/I 这类易混淆字符：这个口令是给人从日志里手抄或复制的。
+func randomPassword(n int) string {
+	const alphabet = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		// crypto/rand 不可恢复；退回时间戳派生值，仍然不落仓库、不至于启动失败。
+		return fmt.Sprintf("cw-%d", time.Now().UnixNano())
+	}
+	for i := range b {
+		b[i] = alphabet[int(b[i])%len(alphabet)]
+	}
+	return string(b)
 }
 
 // createHashSubmitHandler 创建 MQ 消息处理器：消费 Hash 提交消息并调用合约上链

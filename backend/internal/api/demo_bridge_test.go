@@ -34,8 +34,8 @@ func TestDemoLogin(t *testing.T) {
 	r := newTestEngine(t)
 
 	w, resp := doRequest(t, r, http.MethodPost, "/api/auth/login", map[string]string{
-		"username": "alice",
-		"password": "whatever",
+		"username": "admin",
+		"password": testDemoPassword,
 	})
 	assertSuccess(t, w, resp)
 
@@ -52,30 +52,42 @@ func TestDemoLogin(t *testing.T) {
 	if login.Token == "" {
 		t.Error("login should return a token")
 	}
-	if login.User.Username != "alice" {
-		t.Errorf("username = %q, want alice", login.User.Username)
+	if login.User.Username != "admin" {
+		t.Errorf("username = %q, want admin", login.User.Username)
 	}
-	if login.User.Role != "风控审核员" || login.User.DataLevel != "L3" {
+	if login.User.Role != "管理员" || login.User.DataLevel != "L4" {
 		t.Errorf("unexpected role/level: %s / %s", login.User.Role, login.User.DataLevel)
 	}
 }
 
-// TestDemoLoginDefaultsUsername 未传用户名时应回退为 demo。
-func TestDemoLoginDefaultsUsername(t *testing.T) {
+// TestDemoLoginRejectsUnknownUser 未登记的账号不得签发 token。
+//
+// 这是对"演示回退"缺陷的回归测试：早期实现对未知用户名直接签发 token，
+// 相当于任何人构造一个用户名就能通过认证。
+func TestDemoLoginRejectsUnknownUser(t *testing.T) {
 	r := newTestEngine(t)
 
-	w, resp := doRequest(t, r, http.MethodPost, "/api/auth/login", map[string]string{})
-	assertSuccess(t, w, resp)
-
-	var login struct {
-		User struct {
-			Username string `json:"username"`
-		} `json:"user"`
-	}
-	decodeData(t, resp, &login)
-
-	if login.User.Username != "demo" {
-		t.Errorf("username = %q, want demo", login.User.Username)
+	for _, tc := range []struct {
+		name     string
+		username string
+		password string
+	}{
+		{"未知账号", "alice", "whatever"},
+		{"账号密码为空", "", ""},
+		{"口令错误", "admin", "wrong-password"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, _ := doRequest(t, r, http.MethodPost, "/api/auth/login", map[string]string{
+				"username": tc.username,
+				"password": tc.password,
+			})
+			if w.Code != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want 401", w.Code)
+			}
+			if contains(w.Body.String(), "\"token\"") {
+				t.Errorf("401 response must not carry a token, got %s", w.Body.String())
+			}
+		})
 	}
 }
 

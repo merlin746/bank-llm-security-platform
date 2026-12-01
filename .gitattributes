@@ -1,0 +1,23 @@
+# 统一换行风格：仓库内一律按 LF 存储。
+# 没有这一行时，Windows 上的 core.autocrlf=true 会把工作区检出成 CRLF，
+# 导致 `gofmt -l` / `git diff` 报一堆"只差行尾"的假差异。
+* text=auto eol=lf
+
+# Windows 脚本必须保持 CRLF，否则 cmd / PowerShell 可能无法正确执行
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# 二进制文件不做换行转换
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.pdf binary
+*.docx binary
+*.xlsx binary
+*.pptx binary
+*.zip binary
+*.gz binary
+*.db binary

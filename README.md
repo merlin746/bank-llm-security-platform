@@ -62,6 +62,11 @@ go build -o chainwise-server ./cmd/server
 > Redis / RabbitMQ 未启动时网关**仍可运行**（自动降级：无缓存、无异步对账），便于本地演示。
 > 审计数据库用文件型 SQLite，首次启动自动建表（`chainwise.db`），无需安装任何服务。
 
+> **演示账号**：`admin`（管理员）/ `risk_01`（风控审核员）/ `teller_01`（普通柜员）。
+> 仓库**不保存明文口令**——启动日志会打印本次运行生成的随机口令（`[WARN] ... 口令 = xxx`）；
+> 需要固定口令时用环境变量 `CHAINWISE_DEMO_PASSWORD` 或 `config.yaml` 的 `demo.password` 指定。
+> 除这三个账号外没有其他登录途径。
+
 ### 3. 启动前端
 
 ```bash
@@ -94,3 +99,7 @@ cd frontend && npm run build
 
 - 成员：同学一（Go 后端与链上合约）· 同学二（前端可视化与联调契约）· 同学三（AI 算法）
 - 源码仓库：<https://github.com/merlin746/bank-llm-security-platform>
+
+## 许可
+
+[MIT](LICENSE)

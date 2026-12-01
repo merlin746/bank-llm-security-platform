@@ -6,6 +6,11 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// EnvDemoPassword 是覆盖演示账号口令的环境变量名。
+//
+// 优先级高于 config.yaml 的 demo.password，让"本地固定口令"不必落到受版本管理的文件里。
+const EnvDemoPassword = "CHAINWISE_DEMO_PASSWORD"
+
 type Config struct {
 	Server   ServerConfig   `yaml:"server"`
 	Database DatabaseConfig `yaml:"database"`
@@ -14,6 +19,16 @@ type Config struct {
 	Fisco    FiscoConfig    `yaml:"fisco"`
 	AI       AIConfig       `yaml:"ai"`
 	Log      LogConfig      `yaml:"log"`
+	Demo     DemoConfig     `yaml:"demo"`
+}
+
+// DemoConfig 是内置演示账号（admin / risk_01 / teller_01）的配置。
+//
+// 仓库内不保存任何明文口令：Password 留空时启动流程会生成一次性随机口令并打印到
+// 启动日志；需要固定口令时优先用环境变量到 CHAINWISE_DEMO_PASSWORD 覆盖，避免把
+// 口令提交进版本库。
+type DemoConfig struct {
+	Password string `yaml:"password"`
 }
 
 // DatabaseConfig 是链下审计数据库的配置。
@@ -93,6 +108,11 @@ func Load(path string) (*Config, error) {
 	}
 	if cfg.AI.BaseURL == "" {
 		cfg.AI.BaseURL = "http://127.0.0.1:8000"
+	}
+
+	// 环境变量优先于配置文件：固定演示口令时无需改动受版本管理的 config.yaml。
+	if v := os.Getenv(EnvDemoPassword); v != "" {
+		cfg.Demo.Password = v
 	}
 
 	return &cfg, nil

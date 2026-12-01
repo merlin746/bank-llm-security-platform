@@ -47,23 +47,37 @@ type demoUser struct {
 // 又不会让登录明显变慢。调高到 12 需要重新评估登录接口的 P99。
 const bcryptCost = 10
 
-// demoSeedUsers 是内置演示账号，只存 bcrypt 哈希，源码中不保留明文口令。
+// demoSeedUsers 是内置演示账号的元数据（用户名 / 角色 / 密级）。
 //
-// 对应口令（仅本地演示）：admin/admin、risk_01/risk_01、teller_01/teller_01。
-// 生产环境应由初始化流程从密钥管理系统注入，并强制首次登录改密。
+// 口令既不写在源码里，也不写进仓库的配置文件里：passwordHash 由 SeedDemoPassword
+// 在启动时按 demo.password（或一次性随机口令）写入。因此公开仓库中既没有明文口令，
+// 也不存在"拿去就能登录"的固定哈希。
 var demoSeedUsers = []demoUser{
-	{
-		ID: 1, Username: "admin", Role: "管理员", DataLevel: "L4",
-		passwordHash: "$2a$10$Bq3w/j6IY27VgBfUsrcWZ.FXNm9BZnEhzmNy96OG7kqvEILf0fq8q",
-	},
-	{
-		ID: 2, Username: "risk_01", Role: "风控审核员", DataLevel: "L3",
-		passwordHash: "$2a$10$C9xaVJ3LxPMuYbxddi6RXeIiHGHjyC3lATYfs.vAO/rlAfwJ8tfgK",
-	},
-	{
-		ID: 3, Username: "teller_01", Role: "普通柜员", DataLevel: "L2",
-		passwordHash: "$2a$10$X1u0ik0AtD.J0XkHuMHaPO0.vygUjnrRX7TDZieikkzz.in/tWJj6",
-	},
+	{ID: 1, Username: "admin", Role: "管理员", DataLevel: "L4"},
+	{ID: 2, Username: "risk_01", Role: "风控审核员", DataLevel: "L3"},
+	{ID: 3, Username: "teller_01", Role: "普通柜员", DataLevel: "L2"},
+}
+
+// demoPasswordHash 是当前演示口令的哈希，由 SeedDemoPassword 设置。
+//
+// 为空表示尚未设置口令：此时所有演示账号都无法登录（verifyPassword 对空哈希直接判失败），
+// 这比"默认口令可用"安全——忘记配置的后果是登不上，而不是被默认口令登进去。
+var demoPasswordHash string
+
+// SeedDemoPassword 用给定口令重置全部内置演示账号的登录口令。
+//
+// 由启动流程调用（cmd/server/main.go）：配置了 demo.password 就用配置值，否则生成
+// 一次性随机口令并打印到启动日志。口令为空表示禁用演示账号登录。
+//
+// 只在启动与测试初始化阶段调用，因此不加锁；运行期不再修改这个变量。
+func SeedDemoPassword(password string) error {
+	hash, err := hashPassword(password)
+	if err != nil {
+		return err
+	}
+	demoPasswordHash = hash
+	demoUsers.reset()
+	return nil
 }
 
 // hashPassword 生成 bcrypt 哈希。
@@ -133,6 +147,7 @@ func (s *userStore) reset() {
 	s.users = make([]*demoUser, 0, len(demoSeedUsers))
 	for i := range demoSeedUsers {
 		u := demoSeedUsers[i] // 值拷贝，避免多个 store 共享同一个指针
+		u.passwordHash = demoPasswordHash
 		s.users = append(s.users, &u)
 	}
 	s.nextID = len(s.users) + 1
