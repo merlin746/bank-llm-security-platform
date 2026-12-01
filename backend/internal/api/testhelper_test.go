@@ -21,6 +21,21 @@ func init() {
 	gin.SetMode(gin.TestMode)
 }
 
+// testDemoPassword 是测试用的演示账号口令。
+//
+// 生产代码里演示口令由启动流程注入（配置或一次性随机），仓库不保存明文口令；
+// 测试需要一个确定的已知口令，因此在这里显式种入。
+const testDemoPassword = "test-demo-password"
+
+// resetDemoUsers 把演示账号存储重置到已知状态（固定口令），供每个用例独立使用。
+func resetDemoUsers(t *testing.T) {
+	t.Helper()
+
+	if err := SeedDemoPassword(testDemoPassword); err != nil {
+		t.Fatalf("seed demo password failed: %v", err)
+	}
+}
+
 // newTestEngine 构造一个与生产路由完全一致的 gin 引擎。
 //
 // 所有外部依赖（Redis / RabbitMQ）均传 nil：生产代码对 nil 依赖做了降级处理
@@ -29,7 +44,7 @@ func init() {
 func newTestEngine(t *testing.T) *gin.Engine {
 	t.Helper()
 
-	demoUsers.reset()
+	resetDemoUsers(t)
 
 	h := NewHandler(nil, nil, nil, nil, (*mq.MQClient)(nil), nil, "http://127.0.0.1:8000")
 	r := gin.New()
@@ -45,7 +60,7 @@ func newTestEngine(t *testing.T) *gin.Engine {
 func newTestEngineWithStore(t *testing.T) (*gin.Engine, *store.Store) {
 	t.Helper()
 
-	demoUsers.reset()
+	resetDemoUsers(t)
 
 	dsn := filepath.ToSlash(filepath.Join(t.TempDir(), "audit.db")) +
 		"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
