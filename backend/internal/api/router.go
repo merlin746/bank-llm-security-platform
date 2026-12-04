@@ -109,6 +109,8 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 		perm := api.Group("/permission")
 		{
 			perm.GET("/users/:address", h.GetUserPermission)
+			// 写路径：真正发 registerUser 交易上链，仅管理员可用。
+			perm.POST("/users", h.RegisterPermissionUser)
 			perm.POST("/check-access", h.CheckAccess)
 		}
 

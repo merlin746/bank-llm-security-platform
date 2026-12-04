@@ -113,6 +113,15 @@ func run() error {
 	complianceClient := contract.NewCompliancePolicyClient(&cfg.Fisco)
 	reconClient := contract.NewNodeReconciliationClient(&cfg.Fisco)
 
+	// 写交易签名器（可选）。未配置时写接口一律返回 503，
+	// 而不是"看起来成功"——链上权限没改却说改好了，比报错危险得多。
+	if writeSigner, serr := contract.NewCastSigner(&cfg.Fisco); serr != nil {
+		log.Printf("[INFO] 合约写交易未启用：%v", serr)
+	} else {
+		accessCtrlClient.WithWriteSigner(writeSigner)
+		log.Println("[INFO] contract write signer ready (foundry cast)")
+	}
+
 	// 后台消费者用一个可取消的根 context 统一管理生命周期，
 	// 关闭时先取消它，让消费者把手上的消息处理完再退出。
 	backgroundCtx, stopBackground := context.WithCancel(context.Background())

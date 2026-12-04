@@ -122,6 +122,39 @@ type FiscoConfig struct {
 	AccessControlContract    string `yaml:"access_control_contract"`
 	CompliancePolicyContract string `yaml:"compliance_policy_contract"`
 	ReconciliationContract   string `yaml:"reconciliation_contract"`
+
+	// WriteSigner 配置合约写交易的签名方式。留空表示只读模式：
+	// 所有写接口一律返回 ErrSignerUnavailable，绝不伪造成功。
+	WriteSigner WriteSignerConfig `yaml:"write_signer"`
+}
+
+// 写交易签名模式。
+const (
+	// SignerModeUnlocked 由节点代为签名（anvil / hardhat / 已解锁账户）。
+	// 不接触私钥，适合本地联调与 CI；生产环境不要用。
+	SignerModeUnlocked = "unlocked"
+	// SignerModePrivateKey 从环境变量读取私钥，交给 cast 签名。
+	// 私钥会出现在子进程参数里，进程列表可见——只在受控环境里用。
+	SignerModePrivateKey = "private-key"
+)
+
+// WriteSignerConfig 是合约写交易的签名器配置。
+//
+// 为什么不在 Go 里自己签：secp256k1 + RLP 编码用标准库写不出来，
+// 而引入 go-ethereum / FISCO Go-SDK 会打破本项目"零链 SDK 依赖"的约束。
+// 折中方案是把签名交给外部工具（foundry 的 cast），Go 只负责构造调用与解析回执；
+// 这样写交易是真实上链的，代价是多一个运行时依赖。
+type WriteSignerConfig struct {
+	// Mode 取值见 SignerMode*；留空 = 禁用写交易。
+	Mode string `yaml:"mode"`
+	// CastPath 是 cast 可执行文件路径，默认 "cast"（走 PATH）。
+	CastPath string `yaml:"cast_path"`
+	// RPCURL 默认取 fisco.node_endpoint。
+	RPCURL string `yaml:"rpc_url"`
+	// From 是 unlocked 模式下的发信地址（该账户必须已在节点解锁）。
+	From string `yaml:"from"`
+	// PrivateKeyEnv 是 private-key 模式下存放私钥的环境变量名。
+	PrivateKeyEnv string `yaml:"private_key_env"`
 }
 
 type LogConfig struct {

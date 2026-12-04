@@ -26,6 +26,15 @@ fisco:
   access_control_contract: "0x0000000000000000000000000000000000000001"
   compliance_policy_contract: "0x0000000000000000000000000000000000000002"
   reconciliation_contract: "0x0000000000000000000000000000000000000003"
+  # 合约写交易签名器。mode 留空 = 只读模式，写接口返回 503（不会假成功）。
+  #   unlocked    ：由节点代签（anvil/hardhat 已解锁账户），不碰私钥，仅限本地联调
+  #   private-key ：从环境变量读私钥交给 foundry cast 签名（私钥会进子进程参数）
+  write_signer:
+    mode: ""
+    cast_path: "cast"
+    rpc_url: ""            # 留空取 node_endpoint
+    from: ""               # unlocked 模式的发信地址
+    private_key_env: "CHAINWISE_DEPLOYER_KEY"  # private-key 模式读取的环境变量名
 
 ai:
   # AI 语义风控微服务（FastAPI）：Prompt 检测、输出脱敏、行为风险评分
