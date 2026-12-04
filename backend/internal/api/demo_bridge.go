@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/chainwise/backend/internal/auth"
 	"github.com/chainwise/backend/internal/config"
+	"github.com/chainwise/backend/internal/contract"
 	"github.com/chainwise/backend/internal/model"
 	"github.com/chainwise/backend/internal/store"
 )
@@ -293,15 +295,24 @@ func (h *Handler) DemoAccessTest(c *gin.Context) {
 	contractDecided := false
 	if h.accessCtrlClient != nil && levelOK && userAddr != "" {
 		allowedOnChain, reason, err := h.accessCtrlClient.CheckAccess(userAddr, requestedRank)
-		if err != nil {
-			// 链不可用不是"拒绝"，而是"这次没用合约判定"：结论退回本地规则，
-			// 但必须把 decisionSource 暴露出去，避免读者误以为合约投了票。
-			decisionSource = "local-fallback"
-		} else {
+		switch {
+		case err == nil:
 			decisionSource = "contract"
 			contractDecided = true
 			contractReason = reason
 			canAccess = allowedOnChain
+		case errors.Is(err, contract.ErrChainUnavailable):
+			// 链不可用：这次"没有合约投票"，退回本地规则但必须标明来源，
+			// 避免读者误以为合约认可了这个结论。
+			decisionSource = "local-fallback"
+		default:
+			// 合约 revert（用户未注册 / 已停用）是**明确的拒绝**，不是链路故障。
+			// 若把它一并当作 fallback，本地角色表就会把"合约拒绝"悄悄放行——
+			// 这正是"权限由合约裁决"最容易被架空的地方。
+			decisionSource = "contract"
+			contractDecided = true
+			canAccess = false
+			contractReason = err.Error()
 		}
 	}
 
@@ -352,9 +363,12 @@ func (h *Handler) DemoAccessTest(c *gin.Context) {
 		accessMsg = rateCheck.Message
 	}
 
-	// 放行条件是"权限允许 AND 频次未超限"：两者任一不满足都算 block，
-	// 后续阶段统一按这个结论短路，避免两套判断散落在下面几处 if 里。
-	allowed := canAccess && !rateCheck.Blocked
+	// 放行结论直接取阶段状态，避免"stage 说 block、verdict 却说 pass"的自相矛盾。
+	//
+	// 早先是 allowed := canAccess && !rateCheck.Blocked。但合约裁决会改写 canAccess，
+	// 一旦合约结论与本地入参校验分歧（例如角色非法、合约却按地址放行），
+	// 两套判断就会各说各话——阶段渲染成拦截，总裁决却是通过。
+	allowed := accessStatus == "pass"
 
 	stages = append(stages, demoStage{
 		Key: "access-control", Name: "权限/密级校验", Owner: "A",

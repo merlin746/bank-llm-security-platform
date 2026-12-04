@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -183,6 +184,89 @@ func TestContractCanDenyDespiteLocalAllowance(t *testing.T) {
 	if result.Stages[3].Status != "skip" || result.Stages[4].Status != "skip" {
 		t.Errorf("downstream stages should be skipped after a block, got %q / %q",
 			result.Stages[3].Status, result.Stages[4].Status)
+	}
+}
+
+// newRevertingChain 起一个对所有 eth_call 都返回 JSON-RPC error 的节点。
+//
+// 合约 revert（如用户未注册 / 已停用）与"节点连不上"是两件完全不同的事：
+// 前者是明确的拒绝，后者才是依赖不可用。这个假节点用来锁住这条区分。
+func newRevertingChain(t *testing.T, message string) *httptest.Server {
+	t.Helper()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID int `json:"id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"jsonrpc": "2.0",
+			"id":      req.ID,
+			"error":   map[string]interface{}{"code": 3, "message": message},
+		})
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// TestContractRevertIsDenialNotFallback 合约 revert 必须判为拒绝，不能退回本地放行。
+func TestContractRevertIsDenialNotFallback(t *testing.T) {
+	chain := newRevertingChain(t, "execution reverted: AccessControl: user not active")
+	r := newEngineWithChain(t, chain.URL)
+
+	// 本地规则认为"风控审核员可以访问 L2"，但合约说这个地址未启用。
+	// 如果实现把 revert 当成"链不可用"退回本地，这里就会错误放行。
+	w, resp := doRequest(t, r, http.MethodPost, "/api/gateway/access-test", map[string]string{
+		"role":      "风控审核员",
+		"dataLevel": "L2",
+		"action":    "查询",
+		"userAddr":  "0x00000000000000000000000000000000000000cc",
+	})
+	assertSuccess(t, w, resp)
+
+	var result attackTestResponse
+	decodeData(t, resp, &result)
+
+	access := result.Stages[2]
+	if access.Status != "block" {
+		t.Errorf("access-control status = %q, want block (a revert is a denial)", access.Status)
+	}
+	if source, _ := access.Extra["decisionSource"].(string); source != "contract" {
+		t.Errorf("decisionSource = %q, want contract (a revert is not an outage)", access.Extra["decisionSource"])
+	}
+	if reason, _ := access.Extra["contractReason"].(string); !strings.Contains(reason, "user not active") {
+		t.Errorf("contractReason = %v, want the revert message", access.Extra["contractReason"])
+	}
+	if result.Verdict != "block" {
+		t.Errorf("verdict = %q, want block", result.Verdict)
+	}
+}
+
+// TestInvalidRoleIsNotOverriddenByContract 本地入参校验已拒绝时，合约放行不能翻转结论。
+//
+// 这不是假想场景：角色是请求方自报的，合约只看地址。若实现用
+// `allowed := canAccess && !rateBlocked` 计算总裁决，合约返回 true 就会把
+// canAccess 改写成 true，于是 stage 显示 block、verdict 却是 pass。
+func TestInvalidRoleIsNotOverriddenByContract(t *testing.T) {
+	chain := newFakeChain(t, true, "")
+	r := newEngineWithChain(t, chain.URL)
+
+	w, resp := doRequest(t, r, http.MethodPost, "/api/gateway/access-test", map[string]string{
+		"role":      "未定义角色",
+		"dataLevel": "L2",
+		"action":    "查询",
+		"userAddr":  "0x00000000000000000000000000000000000000dd",
+	})
+	assertSuccess(t, w, resp)
+
+	var result attackTestResponse
+	decodeData(t, resp, &result)
+
+	if result.Stages[2].Status != "block" {
+		t.Errorf("access-control status = %q, want block (unknown role)", result.Stages[2].Status)
+	}
+	if result.Verdict != "block" {
+		t.Errorf("verdict = %q, want block — it must follow the access-control stage", result.Verdict)
 	}
 }
 
