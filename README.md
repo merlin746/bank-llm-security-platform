@@ -93,15 +93,47 @@ npm run dev                             # http://localhost:5173
 ## 测试
 
 ```bash
-# 智能合约（Foundry，73 个用例）
+# 智能合约（Foundry，73 个用例；已用 forge 1.10.1 + solc 0.8.34 实跑全绿）
 cd chain && forge test
 
-# Go 后端（191 个用例：认证 / 合约客户端 / 五阶段编排 / 审计库）
+# Go 后端（195 个用例：认证 / 合约客户端 / 五阶段编排 / 审计库）
 cd backend && go test ./...
 
 # 前端构建校验
 cd frontend && npm run build
 ```
+
+## 本机链上联调（可选，不需要 FISCO 节点）
+
+合约是普通 Solidity，网关只发标准 JSON-RPC `eth_call`，所以任意 EVM 节点都能跑通。
+仓库提供一个一键脚本：起 anvil → 编译部署 `AccessControl` → 起网关 → 断言
+「权限确实由合约裁决」。
+
+```powershell
+# 需要 foundry（anvil / forge / cast）与 go
+pwsh -ExecutionPolicy Bypass -File scripts/chain-e2e.ps1
+```
+
+成功时输出三段断言：
+
+```
+[PASS] registered owner is allowed by contract
+[PASS] unknown address is denied by contract revert
+[PASS] verdict follows the access-control stage
+E2E OK — decisions came from the deployed contract
+```
+
+想对已有节点跑集成测试，设置环境变量后执行：
+
+```bash
+CHAINWISE_CHAIN_E2E=1 \
+CHAINWISE_CHAIN_ENDPOINT=http://127.0.0.1:8545 \
+CHAINWISE_ACCESS_CONTROL_CONTRACT=0x<已部署地址> \
+CHAINWISE_E2E_ADDRESS=0x<已注册且启用的地址> \
+go test ./internal/contract/ -run TestChainE2E -v
+```
+
+> 若 svm 无法下载 solc，给脚本加 `-SolcPath <solc 可执行文件路径>` 跳过自动安装。
 
 ## 协作规范
 
