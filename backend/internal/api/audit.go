@@ -108,12 +108,19 @@ func (h *Handler) GetRequestDetail(c *gin.Context) {
 		}
 		if entry != nil {
 			payload := gin.H{"audit": entry}
-			if result, rerr := h.reconClient.GetReconciliationResult(requestID); rerr == nil {
-				payload["reconciliation"] = result
+			if h.reconClient != nil {
+				if result, rerr := h.reconClient.GetReconciliationResult(requestID); rerr == nil {
+					payload["reconciliation"] = result
+				}
 			}
 			c.JSON(http.StatusOK, model.Success(payload))
 			return
 		}
+	}
+
+	if h.reconClient == nil {
+		c.JSON(http.StatusNotFound, model.Error(404, "request not found"))
+		return
 	}
 
 	result, err := h.reconClient.GetReconciliationResult(requestID)
@@ -186,6 +193,14 @@ func (h *Handler) GetUserPermission(c *gin.Context) {
 		return
 	}
 
+	// 回填缓存（cache-aside 的写回一步）。没有这一步，下一次请求还是要打链上，
+	// "缓存"就只剩下一次性的读，命中率永远是 0。
+	if h.cacheClient != nil {
+		if cerr := h.cacheClient.SetUserPermission(c.Request.Context(), address, perm); cerr != nil {
+			log.Printf("[WARN] cache user permission failed: address=%s err=%v", address, cerr)
+		}
+	}
+
 	c.JSON(http.StatusOK, model.Success(perm))
 }
 
@@ -212,13 +227,45 @@ func (h *Handler) CheckAccess(c *gin.Context) {
 	}))
 }
 
-// GetActivePolicy 获取当前生效策略
+// cachedPolicy 对应 PreloadPolicies 写入缓存的结构（version + rules）。
+//
+// 读写两侧必须是同一个形状，否则 Unmarshal 出来的 version 是零值——
+// "缓存里明明有数据、读出来却是空对象"是这类缓存最难查的错。
+type cachedPolicy struct {
+	Version *model.PolicyVersionInfo `json:"version"`
+	Rules   []string                 `json:"rules"`
+}
+
+// GetActivePolicy 获取当前生效策略。
+//
+// 读路径是 cache-aside：先读缓存，未命中再回源（合约），回源后写回缓存。
+// 配合 main.go 里的定时刷新，才构成"启动预加载 + TTL 刷新 + 未命中回源"的完整三段。
 func (h *Handler) GetActivePolicy(c *gin.Context) {
+	ctx := c.Request.Context()
+
+	if h.cacheClient != nil {
+		var cached cachedPolicy
+		if err := h.cacheClient.GetActivePolicy(ctx, &cached); err == nil && cached.Version != nil {
+			c.JSON(http.StatusOK, model.Success(cached.Version))
+			return
+		}
+	}
+
 	version, err := h.complianceClient.GetActiveVersion()
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, model.Error(500, "failed to get active policy"))
 		return
 	}
+
+	if h.cacheClient != nil {
+		rules, rerr := h.complianceClient.GetActiveRuleIDs()
+		if rerr != nil {
+			log.Printf("[WARN] load active rules failed while backfilling cache: %v", rerr)
+		} else if serr := h.cacheClient.SetActivePolicy(ctx, cachedPolicy{Version: version, Rules: rules}); serr != nil {
+			log.Printf("[WARN] cache active policy failed: %v", serr)
+		}
+	}
+
 	c.JSON(http.StatusOK, model.Success(version))
 }
 

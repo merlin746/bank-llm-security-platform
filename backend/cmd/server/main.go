@@ -105,23 +105,48 @@ func run() error {
 	complianceClient := contract.NewCompliancePolicyClient(&cfg.Fisco)
 	reconClient := contract.NewNodeReconciliationClient(&cfg.Fisco)
 
-	// 预加载策略到 Redis 缓存
-	if cacheClient != nil && complianceClient != nil {
-		ctx := context.Background()
-		preloadFn := func() (interface{}, error) {
-			return complianceClient.GetPolicyForCache()
-		}
-		if err := cacheClient.PreloadPolicies(ctx, preloadFn); err != nil {
-			log.Printf("[WARN] policy preload failed: %v", err)
-		} else {
-			log.Println("[INFO] policies preloaded to cache")
-		}
-	}
-
 	// 后台消费者用一个可取消的根 context 统一管理生命周期，
 	// 关闭时先取消它，让消费者把手上的消息处理完再退出。
 	backgroundCtx, stopBackground := context.WithCancel(context.Background())
 	defer stopBackground()
+
+	// 策略缓存：启动预加载一次，之后按 TTL 的一半周期刷新。
+	//
+	// 只有预加载、没有刷新时，这份数据会在 TTL 到期后自然消失，而读路径又是
+	// "命中缓存才返回"，结果就是缓存大部分时间是空的、每次都回源——预加载形同虚设。
+	// 加上定时刷新，"启动预加载 + TTL 刷新"才是一句完整的话。
+	if cacheClient != nil && complianceClient != nil {
+		refreshPolicies := func() error {
+			return cacheClient.PreloadPolicies(context.Background(), func() (interface{}, error) {
+				return complianceClient.GetPolicyForCache()
+			})
+		}
+
+		if err := refreshPolicies(); err != nil {
+			log.Printf("[WARN] policy preload failed: %v", err)
+		} else {
+			log.Println("[INFO] policies preloaded to cache")
+		}
+
+		go func() {
+			ticker := time.NewTicker(policyRefreshInterval(cfg.Redis.PolicyCacheTTLSecs))
+			defer ticker.Stop()
+
+			for {
+				select {
+				case <-backgroundCtx.Done():
+					log.Println("[INFO] policy cache refresher stopped")
+					return
+				case <-ticker.C:
+					if err := refreshPolicies(); err != nil {
+						// 刷新失败不退出：缓存里还是上一次的策略，比没有策略好；
+						// 但必须每轮都打 WARN，否则"策略过期没人知道"。
+						log.Printf("[WARN] policy refresh failed: %v", err)
+					}
+				}
+			}
+		}()
+	}
 
 	// 启动 MQ 消费服务（异步对账）
 	if mqClient != nil {
@@ -140,7 +165,7 @@ func run() error {
 
 	handler := api.NewHandler(
 		cacheClient, accessCtrlClient, complianceClient, reconClient, mqClient, db, cfg.AI.BaseURL,
-	)
+	).WithSecurityPolicy(cfg.Security.AIUnavailablePolicy)
 	handler.RegisterRoutes(r)
 
 	srv := &http.Server{
@@ -242,6 +267,21 @@ func randomPassword(n int) string {
 	return string(b)
 }
 
+// policyRefreshInterval 取缓存 TTL 的一半作为刷新周期。
+//
+// 必须在 TTL 到期之前写回新值，否则中间会有一段"缓存为空、并发回源"的窗口；
+// 下限 10s 防止把 TTL 配得很小时刷新 goroutine 变成忙轮询。
+func policyRefreshInterval(ttlSecs int) time.Duration {
+	if ttlSecs <= 0 {
+		ttlSecs = 60
+	}
+	interval := time.Duration(ttlSecs/2) * time.Second
+	if interval < 10*time.Second {
+		interval = 10 * time.Second
+	}
+	return interval
+}
+
 // createHashSubmitHandler 创建 MQ 消息处理器：消费 Hash 提交消息并调用合约上链
 func createHashSubmitHandler(reconClient *contract.NodeReconciliationClient, cacheClient *cache.Cache) mq.MessageHandler {
 	return func(ctx context.Context, body []byte) error {
@@ -255,21 +295,33 @@ func createHashSubmitHandler(reconClient *contract.NodeReconciliationClient, cac
 		log.Printf("[MQ] processing hash submit: request=%s nodeType=%d", msg.RequestID, msg.NodeType)
 
 		// 调用合约提交节点 Hash
-		ready, err := reconClient.SubmitNodeHash(msg.RequestID, msg.NodeType, msg.NodeHash)
+		ready, err := reconClient.SubmitNodeHash(msg.RequestID, msg.NodeType, msg.NodeHash, msg.Submitter)
 		if err != nil {
 			return fmt.Errorf("submit node hash to chain failed: %w", err)
 		}
 
-		// 如果四节点已全部提交，自动触发对账结果推送
+		// 四节点齐备后触发对账，并把异常节点回推到缓存（供大屏展示）
 		if ready {
-			result, err := reconClient.GetReconciliationResult(msg.RequestID)
-			if err == nil && cacheClient != nil {
-				// 推送异常到 Redis 缓存（供大屏展示）
-				if !result.Consistent {
-					cacheClient.PushAnomaly(ctx, result)
+			result, rerr := reconClient.GetReconciliationResult(msg.RequestID)
+			if rerr != nil {
+				log.Printf("[WARN] reconciliation failed: request=%s err=%v", msg.RequestID, rerr)
+				return nil
+			}
+
+			if result.Consistent {
+				log.Printf("[MQ] reconciliation passed: request=%s consensus=%s",
+					msg.RequestID, result.ConsensusHash)
+				return nil
+			}
+
+			log.Printf("[MQ] reconciliation found anomalies: request=%s nodes=%v",
+				msg.RequestID, result.AnomalousNodes)
+
+			if cacheClient != nil {
+				if perr := cacheClient.PushAnomaly(ctx, result); perr != nil {
+					log.Printf("[WARN] push anomaly failed: request=%s err=%v", msg.RequestID, perr)
 				}
 			}
-			log.Printf("[MQ] reconciliation completed for request=%s consistent=%v", msg.RequestID, result.Consistent)
 		}
 
 		return nil

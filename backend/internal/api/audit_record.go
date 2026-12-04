@@ -10,6 +10,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/chainwise/backend/internal/middleware"
 	"github.com/chainwise/backend/internal/store"
 )
 
@@ -27,6 +28,20 @@ func newRequestID() string {
 		return fmt.Sprintf("req-fallback-%d", time.Now().UnixNano())
 	}
 	return "req-" + hex.EncodeToString(b)
+}
+
+// requestIDFrom 取本次请求的标识。
+//
+// 优先复用 RequestID 中间件写入的 X-Request-ID：审计表与访问日志用的是同一个值，
+// 事后才能"拿一个 ID 把网关日志、审计行、MQ 消息、链上交易串起来"。
+// 原实现在这里另起一个 newRequestID()，于是两套 ID 各说各话，grep 日志永远对不上审计行。
+//
+// 只有在中间件缺失（例如直接调用 handler 的单元测试）时才回退到本地生成。
+func requestIDFrom(c *gin.Context) string {
+	if rid := middleware.RequestIDFromGin(c); rid != "" {
+		return rid
+	}
+	return newRequestID()
 }
 
 // resolveUsername 解析调用者身份，用于审计留痕。

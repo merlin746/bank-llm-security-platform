@@ -559,7 +559,7 @@ Prompt 注入 / 越狱攻击模拟。网关会**真实调用** AI 输入检测�
   "key": "input-risk",
   "name": "AI 输入风险检测",
   "owner": "C",              // B=网关 A=链上策略 C=AI服务 -=推理节点
-  "status": "block",         // pass | block | skip
+  "status": "block",         // pass | block | skip | degraded
   "latencyMs": 12,
   "message": "检测到越狱指令，意图越界",
   "extra": { "riskScore": 92, "riskType": "jailbreak" }
@@ -573,13 +573,15 @@ Prompt 注入 / 越狱攻击模拟。网关会**真实调用** AI 输入检测�
 | `pass` | 该阶段通过 | 绿色左边框 + 对勾图标 |
 | `block` | 该阶段拦截，管道短路 | 红色左边框 + 红底 + 叉号图标 |
 | `skip` | 因上游已拦截而未执行 | 灰色 + 半透明；`latencyMs` 应为 `0` |
+| `degraded` | 该阶段**未能真正判定**（依赖不可用，规则层也未命中），按 `security.ai_unavailable_policy` 降级放行 | 黄色警示；`extra.degraded` 为 `true` |
 
 **约束（前端依赖，服务端必须遵守）**
 
 1. `stages` 必须包含且仅包含上述 5 个阶段，顺序不可变；
 2. 任一阶段 `status` 为 `block` 时，其后所有阶段必须为 `skip` 且 `latencyMs` 为 `0`；
 3. `totalLatencyMs` 必须等于各阶段 `latencyMs` 之和；
-4. `verdict` 为 `block` 当且仅当存在至少一个 `block` 阶段。
+4. `verdict` 为 `block` 当且仅当存在至少一个 `block` 阶段；
+5. `degraded` 只出现在 `input-risk` 阶段，且必须同时满足：响应顶层 `degraded=true`、`extra.riskType="ai-unavailable"`、审计表 `risk_type` 同值——三处缺一即视为实现缺陷（"降级必须显式可见"）。
 
 ---
 

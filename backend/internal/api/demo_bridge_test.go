@@ -145,7 +145,7 @@ func TestDemoAttackTestPipelineContract(t *testing.T) {
 	// 每个阶段都必须有合法的 status，否则前端渲染会错乱
 	for _, s := range result.Stages {
 		switch s.Status {
-		case "pass", "block", "skip":
+		case "pass", "block", "skip", "degraded":
 		default:
 			t.Errorf("stage %s has invalid status %q", s.Key, s.Status)
 		}
@@ -534,31 +534,16 @@ func TestGetRequestListPagination(t *testing.T) {
 	}
 }
 
-func TestGetRequestDetail(t *testing.T) {
+// TestGetRequestDetailUnknownRequest 覆盖"查不到对账记录"时的契约。
+//
+// 旧实现按 requestID 里的字符伪造结论（strings.Contains(id, "0003") 就返回不一致），
+// 现在必须真有四节点提交才算对账过。查不到就给 404 —— 编一个"一致/不一致"的答案，
+// 比返回 404 危险得多。
+func TestGetRequestDetailUnknownRequest(t *testing.T) {
 	r := newTestEngine(t)
 
-	w, resp := doRequest(t, r, http.MethodGet, "/api/v1/audit/requests/REQ-20260826-0003", nil)
-	assertSuccess(t, w, resp)
-
-	var detail struct {
-		Reconciliation struct {
-			RequestID      string `json:"request_id"`
-			Consistent     bool   `json:"consistent"`
-			AnomalousNodes []int  `json:"anomalous_nodes"`
-		} `json:"reconciliation"`
-	}
-	decodeData(t, resp, &detail)
-
-	if detail.Reconciliation.RequestID != "REQ-20260826-0003" {
-		t.Errorf("request_id = %q", detail.Reconciliation.RequestID)
-	}
-	// 桩实现对含 "0003" 的请求返回不一致，用于演示异常节点标记
-	if detail.Reconciliation.Consistent {
-		t.Error("expected the stub to report an inconsistency for request 0003")
-	}
-	if len(detail.Reconciliation.AnomalousNodes) == 0 {
-		t.Error("expected at least one anomalous node for request 0003")
-	}
+	w, _ := doRequest(t, r, http.MethodGet, "/api/v1/audit/requests/REQ-20260826-0003", nil)
+	assertStatus(t, w, http.StatusNotFound)
 }
 
 // ==================== 策略与权限（/api/v1） ====================

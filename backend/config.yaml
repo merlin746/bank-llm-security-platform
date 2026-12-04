@@ -30,6 +30,13 @@ fisco:
 ai:
   base_url: "http://127.0.0.1:8000"
 
+# 安全运行策略
+security:
+  # AI 语义检测不可用时的处置策略：
+  #   degrade（默认）放行但标记 degraded 并写入审计，降级可观测；
+  #   deny 直接拒绝（fail-closed），适合高风险场景。
+  ai_unavailable_policy: "degrade"
+
 # 内置演示账号（admin / risk_01 / teller_01）的口令。
 # 仓库内不保存明文口令：留空时启动过程会生成一次性随机口令并打印到启动日志；
 # 需要固定口令时优先用环境变量 CHAINWISE_DEMO_PASSWORD 覆盖，不要写进本文件。

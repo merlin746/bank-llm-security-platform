@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"fmt"
 	"math/big"
 	"strings"
 	"testing"
@@ -157,6 +158,134 @@ func TestCalculateNodeHashNoFieldAmbiguity(t *testing.T) {
 
 	if ambiguous == plain {
 		t.Error("field separator ambiguity: different field splits produced the same hash")
+	}
+}
+
+// ==================== 对账汇集：四节点提交与回放校验 ====================
+
+func newReconClient() *NodeReconciliationClient {
+	return NewNodeReconciliationClient(&config.FiscoConfig{
+		ReconciliationContract: "0x0000000000000000000000000000000000000003",
+	})
+}
+
+// TestSubmitNodeHashRequiresCanonicalRecord 没有登记规范化载荷就拒收。
+func TestSubmitNodeHashRequiresCanonicalRecord(t *testing.T) {
+	c := newReconClient()
+
+	if _, err := c.SubmitNodeHash("REQ-1", int(model.NodeAccess), "0xabc", "node-access"); err == nil {
+		t.Fatal("expected an error when no canonical record was registered")
+	}
+}
+
+// TestReconciliationReportsConsistent 四节点按同一份记录提交 → 一致。
+func TestReconciliationReportsConsistent(t *testing.T) {
+	c := newReconClient()
+	const (
+		requestID = "REQ-1"
+		payload   = "canonical-payload"
+	)
+
+	c.RegisterCanonical(requestID, payload)
+
+	for i, nt := range AllNodeTypes {
+		ready, err := c.SubmitNodeHash(requestID, int(nt),
+			CalculateNodeHash(requestID, nt, payload), fmt.Sprintf("node-%d", i))
+		if err != nil {
+			t.Fatalf("submit node %s failed: %v", nt, err)
+		}
+
+		wantReady := i == len(AllNodeTypes)-1
+		if ready != wantReady {
+			t.Errorf("ready after node %s = %v, want %v", nt, ready, wantReady)
+		}
+	}
+
+	result, err := c.GetReconciliationResult(requestID)
+	if err != nil {
+		t.Fatalf("GetReconciliationResult failed: %v", err)
+	}
+	if !result.Consistent {
+		t.Errorf("expected consistent, got anomalies %v", result.AnomalousNodes)
+	}
+	if len(result.AnomalousNodes) != 0 {
+		t.Errorf("anomalous nodes = %v, want none", result.AnomalousNodes)
+	}
+	if result.ConsensusHash != canonicalHash(payload) {
+		t.Errorf("consensus hash = %s, want %s", result.ConsensusHash, canonicalHash(payload))
+	}
+}
+
+// TestReconciliationFlagsTamperedNode 某节点提交的指纹与该记录不符 → 只有它是异常节点。
+func TestReconciliationFlagsTamperedNode(t *testing.T) {
+	c := newReconClient()
+	const (
+		requestID = "REQ-2"
+		payload   = "canonical-payload"
+	)
+
+	c.RegisterCanonical(requestID, payload)
+
+	for i, nt := range AllNodeTypes {
+		hash := CalculateNodeHash(requestID, nt, payload)
+		if nt == model.NodeRAG {
+			hash = "0x" + strings.Repeat("ff", 32) // 被改过的指纹
+		}
+		if _, err := c.SubmitNodeHash(requestID, int(nt), hash, fmt.Sprintf("node-%d", i)); err != nil {
+			t.Fatalf("submit node %s failed: %v", nt, err)
+		}
+	}
+
+	result, err := c.GetReconciliationResult(requestID)
+	if err != nil {
+		t.Fatalf("GetReconciliationResult failed: %v", err)
+	}
+	if result.Consistent {
+		t.Fatal("tampered submission must not be reported as consistent")
+	}
+	if len(result.AnomalousNodes) != 1 || result.AnomalousNodes[0] != model.NodeRAG {
+		t.Errorf("anomalous nodes = %v, want [RAG]", result.AnomalousNodes)
+	}
+}
+
+// TestSubmitNodeHashRejectsDuplicateSubmitter 一把私钥不能填满四票。
+func TestSubmitNodeHashRejectsDuplicateSubmitter(t *testing.T) {
+	c := newReconClient()
+	const (
+		requestID = "REQ-3"
+		payload   = "canonical-payload"
+	)
+
+	c.RegisterCanonical(requestID, payload)
+
+	if _, err := c.SubmitNodeHash(requestID, int(model.NodeAccess),
+		CalculateNodeHash(requestID, model.NodeAccess, payload), "same-key"); err != nil {
+		t.Fatalf("first submit failed: %v", err)
+	}
+
+	_, err := c.SubmitNodeHash(requestID, int(model.NodeRAG),
+		CalculateNodeHash(requestID, model.NodeRAG, payload), "same-key")
+	if err == nil {
+		t.Fatal("the same submitter must not fill two node slots")
+	}
+}
+
+// TestReconciliationNotReadyBeforeFourNodes 未齐备时返回错误，而不是"一致"。
+func TestReconciliationNotReadyBeforeFourNodes(t *testing.T) {
+	c := newReconClient()
+	const (
+		requestID = "REQ-4"
+		payload   = "canonical-payload"
+	)
+
+	c.RegisterCanonical(requestID, payload)
+	if _, err := c.SubmitNodeHash(requestID, int(model.NodeAccess),
+		CalculateNodeHash(requestID, model.NodeAccess, payload), "node-access"); err != nil {
+		t.Fatalf("submit failed: %v", err)
+	}
+
+	if _, err := c.GetReconciliationResult(requestID); err == nil {
+		t.Fatal("expected an error before all four nodes submitted")
 	}
 }
 

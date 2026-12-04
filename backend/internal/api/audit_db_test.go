@@ -295,8 +295,11 @@ func TestRequestDetailReturnsAudit(t *testing.T) {
 	if detail.Audit.RequestID != created.RequestID {
 		t.Errorf("audit.request_id = %q, want %q", detail.Audit.RequestID, created.RequestID)
 	}
-	if detail.Reconciliation == nil {
-		t.Error("detail should still include the reconciliation section")
+	// 对账段只在"四节点已提交并齐备"时出现：没有提交却给出一致性结论，
+	// 等于替系统作保。这个引擎没有 MQ 与合约客户端，因此这里只断言审计段完整。
+	if detail.Reconciliation != nil && detail.Reconciliation.RequestID != created.RequestID {
+		t.Errorf("reconciliation.request_id = %q, want %q",
+			detail.Reconciliation.RequestID, created.RequestID)
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/chainwise/backend/internal/cache"
+	"github.com/chainwise/backend/internal/config"
 	"github.com/chainwise/backend/internal/contract"
 	"github.com/chainwise/backend/internal/mq"
 	"github.com/chainwise/backend/internal/store"
@@ -18,6 +19,8 @@ type Handler struct {
 	// db 是链下审计数据库；为 nil 表示数据库不可用，相关接口回退到桩数据。
 	db        *store.Store
 	aiBaseURL string
+	// securityPolicy 是 AI 语义检测不可用时的处置策略（见 config.SecurityConfig）。
+	securityPolicy string
 }
 
 func NewHandler(
@@ -37,7 +40,21 @@ func NewHandler(
 		mqClient:         mqClient,
 		db:               db,
 		aiBaseURL:        aiBaseURL,
+		securityPolicy:   config.PolicyDegrade,
 	}
+}
+
+// WithSecurityPolicy 覆盖 AI 不可用时的处置策略，返回自身以便链式调用。
+//
+// 默认 PolicyDegrade：可用性优先，但降级必须显式可见（阶段状态 + 审计字段）。
+// 高风险部署可配成 PolicyDeny 切换为 fail-closed——选择权留给部署方，
+// 而不是把这个安全语义硬编码进代码。
+func (h *Handler) WithSecurityPolicy(policy string) *Handler {
+	switch policy {
+	case config.PolicyDeny, config.PolicyDegrade:
+		h.securityPolicy = policy
+	}
+	return h
 }
 
 func (h *Handler) RegisterRoutes(r *gin.Engine) {

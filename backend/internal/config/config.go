@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 
 	"gopkg.in/yaml.v3"
@@ -20,6 +21,28 @@ type Config struct {
 	AI       AIConfig       `yaml:"ai"`
 	Log      LogConfig      `yaml:"log"`
 	Demo     DemoConfig     `yaml:"demo"`
+	Security SecurityConfig `yaml:"security"`
+}
+
+// AI 语义检测不可用时的处置策略取值。
+const (
+	// PolicyDegrade 放行，但把该阶段标记为 degraded 并写入审计，让降级显式可见。
+	PolicyDegrade = "degrade"
+	// PolicyDeny 拒绝，fail-closed；适合高风险场景或生产环境。
+	PolicyDeny = "deny"
+)
+
+// SecurityConfig 是安全相关的运行策略。
+//
+// AIUnavailablePolicy 决定"AI 语义检测挂了"这个故障面的语义：
+//   - degrade（默认）：仍然放行，但阶段状态标记 degraded、响应带 degraded 标记、
+//     审计单独记 risk_type=ai-unavailable，使降级可被观测；
+//   - deny：直接拒绝，接受可用性损失换取安全确定性。
+//
+// 之所以做成配置而不是写死：同一份代码在演示环境与生产环境的可用性/安全性
+// 偏好不同，把选择权交给部署方，比替它决定更诚实。
+type SecurityConfig struct {
+	AIUnavailablePolicy string `yaml:"ai_unavailable_policy"`
 }
 
 // DemoConfig 是内置演示账号（admin / risk_01 / teller_01）的配置。
@@ -113,6 +136,18 @@ func Load(path string) (*Config, error) {
 	// 环境变量优先于配置文件：固定演示口令时无需改动受版本管理的 config.yaml。
 	if v := os.Getenv(EnvDemoPassword); v != "" {
 		cfg.Demo.Password = v
+	}
+
+	if cfg.Security.AIUnavailablePolicy == "" {
+		cfg.Security.AIUnavailablePolicy = PolicyDegrade
+	}
+	// 非法取值必须启动即失败：安全策略写错却静默回退回默认值，
+	// 正是这个项目里踩过的"配置静默失效"（见 config_file_test.go）。
+	switch cfg.Security.AIUnavailablePolicy {
+	case PolicyDegrade, PolicyDeny:
+	default:
+		return nil, fmt.Errorf("security.ai_unavailable_policy must be %q or %q, got %q",
+			PolicyDegrade, PolicyDeny, cfg.Security.AIUnavailablePolicy)
 	}
 
 	return &cfg, nil
