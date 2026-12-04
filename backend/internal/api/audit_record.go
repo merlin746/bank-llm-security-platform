@@ -10,6 +10,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/chainwise/backend/internal/middleware"
 	"github.com/chainwise/backend/internal/store"
 )
 
@@ -29,12 +30,29 @@ func newRequestID() string {
 	return "req-" + hex.EncodeToString(b)
 }
 
+// requestIDFrom 取本次请求的标识。
+//
+// 优先复用 RequestID 中间件写入的 X-Request-ID：审计表与访问日志用的是同一个值，
+// 事后才能"拿一个 ID 把网关日志、审计行、MQ 消息、链上交易串起来"。
+// 原实现在这里另起一个 newRequestID()，于是两套 ID 各说各话，grep 日志永远对不上审计行。
+//
+// 只有在中间件缺失（例如直接调用 handler 的单元测试）时才回退到本地生成。
+func requestIDFrom(c *gin.Context) string {
+	if rid := middleware.RequestIDFromGin(c); rid != "" {
+		return rid
+	}
+	return newRequestID()
+}
+
 // resolveUsername 解析调用者身份，用于审计留痕。
 //
-// 当前认证是演示实现（登录只签发不透明 token），因此优先取 X-Username 头。
-// 接入 JWT 或链上签名后，这里应改为从 token 的 subject / 恢复出的地址读取——
-// 那正是本函数被抽出来的原因：替换点只有这一处。
+// 身份只有一个可信来源：认证中间件从签名 token 里解出的 sub。
+// 请求头 X-Username 是可被任意伪造的，只在"没有挂认证中间件"的单元测试回退路径上
+// 使用；受保护路由已由中间件保证 token 有效，线上请求走不到这条回退。
 func resolveUsername(c *gin.Context) string {
+	if claims, ok := middleware.IdentityFromGin(c); ok && claims.Subject != "" {
+		return claims.Subject
+	}
 	if name := c.GetHeader("X-Username"); name != "" {
 		return name
 	}

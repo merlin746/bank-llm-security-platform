@@ -7,10 +7,13 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/chainwise/backend/internal/auth"
 	"github.com/chainwise/backend/internal/config"
+	"github.com/chainwise/backend/internal/middleware"
 	"github.com/chainwise/backend/internal/mq"
 	"github.com/chainwise/backend/internal/store"
 )
@@ -26,6 +29,27 @@ func init() {
 // 生产代码里演示口令由启动流程注入（配置或一次性随机），仓库不保存明文口令；
 // 测试需要一个确定的已知口令，因此在这里显式种入。
 const testDemoPassword = "test-demo-password"
+
+// testAuthSecret 是测试专用的 token 签名密钥（不是生产密钥，仅用于本地测试）。
+const testAuthSecret = "chainwise-test-signing-secret"
+
+// testSigner 是所有测试引擎共用的签名器。
+var testSigner = auth.NewSigner([]byte(testAuthSecret), time.Hour)
+
+// testToken 签发一个测试用的合法 token。
+func testToken(t *testing.T) string {
+	t.Helper()
+
+	token, err := testSigner.Issue(auth.Claims{
+		Subject:   "teller_01",
+		Role:      "普通柜员",
+		DataLevel: "L2",
+	})
+	if err != nil {
+		t.Fatalf("issue test token failed: %v", err)
+	}
+	return token
+}
 
 // resetDemoUsers 把演示账号存储重置到已知状态（固定口令），供每个用例独立使用。
 func resetDemoUsers(t *testing.T) {
@@ -46,7 +70,8 @@ func newTestEngine(t *testing.T) *gin.Engine {
 
 	resetDemoUsers(t)
 
-	h := NewHandler(nil, nil, nil, nil, (*mq.MQClient)(nil), nil, "http://127.0.0.1:8000")
+	h := NewHandler(nil, nil, nil, nil, (*mq.MQClient)(nil), nil, "http://127.0.0.1:8000").
+		WithAuth(testSigner)
 	r := gin.New()
 	h.RegisterRoutes(r)
 	return r
@@ -74,7 +99,8 @@ func newTestEngineWithStore(t *testing.T) (*gin.Engine, *store.Store) {
 		}
 	})
 
-	h := NewHandler(nil, nil, nil, nil, (*mq.MQClient)(nil), db, "http://127.0.0.1:8000")
+	h := NewHandler(nil, nil, nil, nil, (*mq.MQClient)(nil), db, "http://127.0.0.1:8000").
+		WithAuth(testSigner)
 	r := gin.New()
 	h.RegisterRoutes(r)
 	return r, db
@@ -112,6 +138,9 @@ func doRequest(
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	// 受保护路由统一带一个合法 token：默认用例关心的是业务逻辑，
+	// 认证失败的场景由 doRequestNoAuth 单独覆盖，两者不要混在一起。
+	req.Header.Set(middleware.HeaderAuthorization, "Bearer "+testToken(t))
 
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
@@ -166,6 +195,7 @@ func doRequestRaw(
 
 	req := httptest.NewRequest(method, path, bytes.NewReader([]byte(rawBody)))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(middleware.HeaderAuthorization, "Bearer "+testToken(t))
 
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
@@ -173,6 +203,44 @@ func doRequestRaw(
 	var resp apiResponse
 	if w.Body.Len() > 0 {
 		// 非法请求体下响应体本身仍是合法 JSON，但这里不强制解析失败即测试失败
+		_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	}
+	return w, resp
+}
+
+// doRequestNoAuth 发起一次不带 token 的请求。
+//
+// 认证失败的用例必须走这个入口：如果沿用 doRequest（默认带合法 token），
+// "401 拦截"这类断言就永远测不到。
+func doRequestNoAuth(
+	t *testing.T,
+	r *gin.Engine,
+	method, path string,
+	body interface{},
+) (*httptest.ResponseRecorder, apiResponse) {
+	t.Helper()
+
+	var reader *bytes.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal request body failed: %v", err)
+		}
+		reader = bytes.NewReader(raw)
+	} else {
+		reader = bytes.NewReader(nil)
+	}
+
+	req := httptest.NewRequest(method, path, reader)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	var resp apiResponse
+	if w.Body.Len() > 0 {
 		_ = json.Unmarshal(w.Body.Bytes(), &resp)
 	}
 	return w, resp

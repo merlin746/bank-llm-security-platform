@@ -18,7 +18,7 @@
 | 请求体格式 | `application/json; charset=utf-8` |
 | 响应体格式 | `application/json; charset=utf-8` |
 | 字符编码 | UTF-8 |
-| 认证方式 | 请求头 `Authorization: Bearer <token>`（演示阶段为占位令牌） |
+| 认证方式 | 请求头 `Authorization: Bearer <token>`。`POST /api/auth/login` 与 `GET /api/v1/health` 免认证；**其余路由缺 token / token 非法 / 已过期一律 `401`** |
 | 时间格式 | 秒级 Unix 时间戳（链上字段）；`YYYY-MM-DD HH:mm:ss`（展示字段） |
 
 ### 1.2 路由分层说明
@@ -70,6 +70,7 @@
 | `409` | 资源冲突 | 用户名重复 |
 | `500` | 服务内部错误 | 服务端异常 |
 | `502` | 上游服务不可用 | AI 微服务（FastAPI）不可达 |
+| `503` | 依赖不可用 | 链节点未配置或不可达（`ErrChainUnavailable`）；权限/策略查询类接口在此时返回 503，而不是伪造数据或谎报 404 |
 
 > **注意**：HTTP 状态码表达**传输/资源层面**的结果，`code` 表达**业务层面**的结果，两者独立。前端拦截器以 `code !== 0` 判定业务失败。
 
@@ -418,10 +419,15 @@
 
 ```jsonc
 {
-  "token": "demo-token-1700000000000000000",
+  "token": "eyJzdWIiOiJhZG1pbiIsInJvbGUiOiJ….<hmac>",
   "user": { "username": "admin", "role": "管理员", "dataLevel": "L4" }
 }
 ```
+
+> `token` 是 HMAC-SHA256 签名的 `base64url(payload).base64url(signature)`，
+> payload 内含 `sub` / `role` / `data_level` / `iat` / `exp`（默认有效期 2 小时，
+> 由 `auth.token_ttl_seconds` 配置）。客户端只需原样放进 `Authorization` 头，
+> 不需要也不应该依赖 payload 里的字段做鉴权——服务端以验签结果为准。
 
 **错误**
 
@@ -559,7 +565,7 @@ Prompt 注入 / 越狱攻击模拟。网关会**真实调用** AI 输入检测�
   "key": "input-risk",
   "name": "AI 输入风险检测",
   "owner": "C",              // B=网关 A=链上策略 C=AI服务 -=推理节点
-  "status": "block",         // pass | block | skip
+  "status": "block",         // pass | block | skip | degraded
   "latencyMs": 12,
   "message": "检测到越狱指令，意图越界",
   "extra": { "riskScore": 92, "riskType": "jailbreak" }
@@ -573,13 +579,15 @@ Prompt 注入 / 越狱攻击模拟。网关会**真实调用** AI 输入检测�
 | `pass` | 该阶段通过 | 绿色左边框 + 对勾图标 |
 | `block` | 该阶段拦截，管道短路 | 红色左边框 + 红底 + 叉号图标 |
 | `skip` | 因上游已拦截而未执行 | 灰色 + 半透明；`latencyMs` 应为 `0` |
+| `degraded` | 该阶段**未能真正判定**（依赖不可用，规则层也未命中），按 `security.ai_unavailable_policy` 降级放行 | 黄色警示；`extra.degraded` 为 `true` |
 
 **约束（前端依赖，服务端必须遵守）**
 
 1. `stages` 必须包含且仅包含上述 5 个阶段，顺序不可变；
 2. 任一阶段 `status` 为 `block` 时，其后所有阶段必须为 `skip` 且 `latencyMs` 为 `0`；
 3. `totalLatencyMs` 必须等于各阶段 `latencyMs` 之和；
-4. `verdict` 为 `block` 当且仅当存在至少一个 `block` 阶段。
+4. `verdict` 为 `block` 当且仅当存在至少一个 `block` 阶段；
+5. `degraded` 只出现在 `input-risk` 阶段，且必须同时满足：响应顶层 `degraded=true`、`extra.riskType="ai-unavailable"`、审计表 `risk_type` 同值——三处缺一即视为实现缺陷（"降级必须显式可见"）。
 
 ---
 

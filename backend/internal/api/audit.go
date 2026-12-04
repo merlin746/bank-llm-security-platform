@@ -1,12 +1,14 @@
 package api
 
 import (
+	"errors"
 	"log"
 	"net/http"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/chainwise/backend/internal/contract"
 	"github.com/chainwise/backend/internal/model"
 	"github.com/chainwise/backend/internal/store"
 )
@@ -108,12 +110,19 @@ func (h *Handler) GetRequestDetail(c *gin.Context) {
 		}
 		if entry != nil {
 			payload := gin.H{"audit": entry}
-			if result, rerr := h.reconClient.GetReconciliationResult(requestID); rerr == nil {
-				payload["reconciliation"] = result
+			if h.reconClient != nil {
+				if result, rerr := h.reconClient.GetReconciliationResult(requestID); rerr == nil {
+					payload["reconciliation"] = result
+				}
 			}
 			c.JSON(http.StatusOK, model.Success(payload))
 			return
 		}
+	}
+
+	if h.reconClient == nil {
+		c.JSON(http.StatusNotFound, model.Error(404, "request not found"))
+		return
 	}
 
 	result, err := h.reconClient.GetReconciliationResult(requestID)
@@ -167,6 +176,21 @@ func (h *Handler) GetRecentAnomalies(c *gin.Context) {
 	c.JSON(http.StatusOK, model.Success(items))
 }
 
+// respondChainUnavailable 把「链不可用」统一映射为 503。
+//
+// 这类失败既不是「查无此人」(404) 也不是「参数错」(400)，而是依赖不可用。
+// 状态码必须诚实：否则前端会把「链挂了」显示成「用户不存在」，
+// 运维也会照着错误的方向去查数据。
+func respondChainUnavailable(c *gin.Context, err error) bool {
+	if err == nil || !errors.Is(err, contract.ErrChainUnavailable) {
+		return false
+	}
+	// ErrChainUnavailable 的文案本身已经是 "chain unavailable"，包装只补上下文，
+	// 这里不再重复前缀，避免出现 "chain unavailable: chain unavailable: ..."。
+	c.JSON(http.StatusServiceUnavailable, model.Error(503, err.Error()))
+	return true
+}
+
 // GetUserPermission 查询用户权限
 func (h *Handler) GetUserPermission(c *gin.Context) {
 	address := c.Param("address")
@@ -182,8 +206,19 @@ func (h *Handler) GetUserPermission(c *gin.Context) {
 
 	perm, err := h.accessCtrlClient.GetUserInfo(address)
 	if err != nil {
+		if respondChainUnavailable(c, err) {
+			return
+		}
 		c.JSON(http.StatusNotFound, model.Error(404, "user not found"))
 		return
+	}
+
+	// 回填缓存（cache-aside 的写回一步）。没有这一步，下一次请求还是要打链上，
+	// "缓存"就只剩下一次性的读，命中率永远是 0。
+	if h.cacheClient != nil {
+		if cerr := h.cacheClient.SetUserPermission(c.Request.Context(), address, perm); cerr != nil {
+			log.Printf("[WARN] cache user permission failed: address=%s err=%v", address, cerr)
+		}
 	}
 
 	c.JSON(http.StatusOK, model.Success(perm))
@@ -202,6 +237,9 @@ func (h *Handler) CheckAccess(c *gin.Context) {
 
 	allowed, reason, err := h.accessCtrlClient.CheckAccess(req.UserAddr, req.DataLevel)
 	if err != nil {
+		if respondChainUnavailable(c, err) {
+			return
+		}
 		c.JSON(http.StatusInternalServerError, model.Error(500, "check access failed"))
 		return
 	}
@@ -212,13 +250,48 @@ func (h *Handler) CheckAccess(c *gin.Context) {
 	}))
 }
 
-// GetActivePolicy 获取当前生效策略
+// cachedPolicy 对应 PreloadPolicies 写入缓存的结构（version + rules）。
+//
+// 读写两侧必须是同一个形状，否则 Unmarshal 出来的 version 是零值——
+// "缓存里明明有数据、读出来却是空对象"是这类缓存最难查的错。
+type cachedPolicy struct {
+	Version *model.PolicyVersionInfo `json:"version"`
+	Rules   []string                 `json:"rules"`
+}
+
+// GetActivePolicy 获取当前生效策略。
+//
+// 读路径是 cache-aside：先读缓存，未命中再回源（合约），回源后写回缓存。
+// 配合 main.go 里的定时刷新，才构成"启动预加载 + TTL 刷新 + 未命中回源"的完整三段。
 func (h *Handler) GetActivePolicy(c *gin.Context) {
+	ctx := c.Request.Context()
+
+	if h.cacheClient != nil {
+		var cached cachedPolicy
+		if err := h.cacheClient.GetActivePolicy(ctx, &cached); err == nil && cached.Version != nil {
+			c.JSON(http.StatusOK, model.Success(cached.Version))
+			return
+		}
+	}
+
 	version, err := h.complianceClient.GetActiveVersion()
 	if err != nil {
+		if respondChainUnavailable(c, err) {
+			return
+		}
 		c.JSON(http.StatusInternalServerError, model.Error(500, "failed to get active policy"))
 		return
 	}
+
+	if h.cacheClient != nil {
+		rules, rerr := h.complianceClient.GetActiveRuleIDs()
+		if rerr != nil {
+			log.Printf("[WARN] load active rules failed while backfilling cache: %v", rerr)
+		} else if serr := h.cacheClient.SetActivePolicy(ctx, cachedPolicy{Version: version, Rules: rules}); serr != nil {
+			log.Printf("[WARN] cache active policy failed: %v", serr)
+		}
+	}
+
 	c.JSON(http.StatusOK, model.Success(version))
 }
 
@@ -226,6 +299,9 @@ func (h *Handler) GetActivePolicy(c *gin.Context) {
 func (h *Handler) GetActiveRules(c *gin.Context) {
 	rules, err := h.complianceClient.GetActiveRuleIDs()
 	if err != nil {
+		if respondChainUnavailable(c, err) {
+			return
+		}
 		c.JSON(http.StatusInternalServerError, model.Error(500, "failed to get active rules"))
 		return
 	}

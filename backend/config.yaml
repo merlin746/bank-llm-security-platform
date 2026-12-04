@@ -28,7 +28,28 @@ fisco:
   reconciliation_contract: "0x0000000000000000000000000000000000000003"
 
 ai:
+  # AI 语义风控微服务（FastAPI）：Prompt 检测、输出脱敏、行为风险评分
   base_url: "http://127.0.0.1:8000"
+  # 受管控的推理服务（OpenAI 兼容 /v1/chat/completions）。
+  # 留空 = 未配置推理后端，管道第四阶段会显式标记 degraded 说明推理未执行；
+  # 配好之后第四阶段才是真实的模型调用，耗时也是实测值。
+  llm_base_url: ""
+  llm_model: "qwen2-1.5b-instruct"
+
+# 安全运行策略
+security:
+  # AI 语义检测不可用时的处置策略：
+  #   degrade（默认）放行但标记 degraded 并写入审计，降级可观测；
+  #   deny 直接拒绝（fail-closed），适合高风险场景。
+  ai_unavailable_policy: "degrade"
+
+# 会话认证：登录后签发 HMAC-SHA256 签名的 token（Authorization: Bearer <token>）
+auth:
+  # 签名密钥。仓库里不放密钥：留空时启动过程生成一次性随机密钥并打印 WARN，
+  # 后果是重启后已签发的 token 全部失效；多实例部署请用环境变量
+  # CHAINWISE_AUTH_SECRET 注入同一个值。
+  secret: ""
+  token_ttl_seconds: 7200
 
 # 内置演示账号（admin / risk_01 / teller_01）的口令。
 # 仓库内不保存明文口令：留空时启动过程会生成一次性随机口令并打印到启动日志；

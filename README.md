@@ -18,7 +18,8 @@
 ## 技术栈
 
 - **链上**：FISCO BCOS v3.x · Solidity ^0.8.0（+ Foundry 测试）
-- **后端**：Go 1.21 · Gin · go-redis · RabbitMQ
+- **后端**：Go 1.21 · Gin · go-redis · RabbitMQ · 手写 ABI 编码 + JSON-RPC `eth_call`（不依赖第三方链 SDK）
+- **认证**：HMAC-SHA256 签名 token（`Authorization: Bearer`），受保护路由统一校验
 - **数据**：SQLite（纯 Go 驱动，免 CGO）· GORM —— 链下审计日志，可平滑切 PostgreSQL
 - **AI**：Python · FastAPI · PyTorch · Qwen2 · Scikit-learn · SpaCy
 - **前端**：Vue 3 · Element Plus · ECharts · Pinia · Vite
@@ -67,6 +68,17 @@ go build -o chainwise-server ./cmd/server
 > 需要固定口令时用环境变量 `CHAINWISE_DEMO_PASSWORD` 或 `config.yaml` 的 `demo.password` 指定。
 > 除这三个账号外没有其他登录途径。
 
+> **认证**：`POST /api/auth/login` 返回 HMAC-SHA256 签名 token，之后所有受保护路由需带
+> `Authorization: Bearer <token>`（签发密钥用 `CHAINWISE_AUTH_SECRET` 注入；未配置时
+> 每次启动生成随机密钥，重启后已签发 token 失效）。
+>
+> **链上裁决**：`fisco.node_endpoint` 指向节点的 JSON-RPC 端点，权限查询走 `eth_call`。
+> 未部署节点时查询接口返回 503，权限判定退回本地角色表并在 stage 标
+> `decisionSource=local-fallback`——不会伪造一份"合约裁决通过"。
+>
+> **推理后端**：`ai.llm_base_url` 配置 OpenAI 兼容的推理服务；留空时管道的推理与脱敏
+> 阶段标记 `degraded` 并说明未执行，耗时一律是实测值。
+
 ### 3. 启动前端
 
 ```bash
@@ -84,7 +96,7 @@ npm run dev                             # http://localhost:5173
 # 智能合约（Foundry，73 个用例）
 cd chain && forge test
 
-# Go 后端（100 个用例）
+# Go 后端（191 个用例：认证 / 合约客户端 / 五阶段编排 / 审计库）
 cd backend && go test ./...
 
 # 前端构建校验

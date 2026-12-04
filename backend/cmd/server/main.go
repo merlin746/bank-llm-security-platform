@@ -16,6 +16,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/chainwise/backend/internal/api"
+	"github.com/chainwise/backend/internal/auth"
 	"github.com/chainwise/backend/internal/cache"
 	"github.com/chainwise/backend/internal/config"
 	"github.com/chainwise/backend/internal/contract"
@@ -65,6 +66,13 @@ func run() error {
 		return fmt.Errorf("seed demo password failed: %w", err)
 	}
 
+	// token 签名密钥：仓库不保存密钥，未配置时生成一次性随机密钥。
+	// 后果必须说清楚——重启后已签发的 token 全部失效，多实例部署必须共用同一个密钥。
+	signer, err := newSigner(cfg.Auth.Secret, time.Duration(cfg.Auth.TokenTTLSeconds)*time.Second)
+	if err != nil {
+		return fmt.Errorf("init auth signer failed: %w", err)
+	}
+
 	// 链下审计数据库：不可用时降级为"无审计模式"，主链路照常提供服务。
 	var db *store.Store
 	db, err = store.New(&cfg.Database)
@@ -105,23 +113,71 @@ func run() error {
 	complianceClient := contract.NewCompliancePolicyClient(&cfg.Fisco)
 	reconClient := contract.NewNodeReconciliationClient(&cfg.Fisco)
 
-	// 预加载策略到 Redis 缓存
-	if cacheClient != nil && complianceClient != nil {
-		ctx := context.Background()
-		preloadFn := func() (interface{}, error) {
-			return complianceClient.GetPolicyForCache()
-		}
-		if err := cacheClient.PreloadPolicies(ctx, preloadFn); err != nil {
-			log.Printf("[WARN] policy preload failed: %v", err)
-		} else {
-			log.Println("[INFO] policies preloaded to cache")
-		}
-	}
-
 	// 后台消费者用一个可取消的根 context 统一管理生命周期，
 	// 关闭时先取消它，让消费者把手上的消息处理完再退出。
 	backgroundCtx, stopBackground := context.WithCancel(context.Background())
 	defer stopBackground()
+
+	// handler 提前构造：下面的缓存预加载需要调用它的 WarmPermissionCache。
+	handler := api.NewHandler(
+		cacheClient, accessCtrlClient, complianceClient, reconClient, mqClient, db, cfg.AI.BaseURL,
+	).
+		WithSecurityPolicy(cfg.Security.AIUnavailablePolicy).
+		WithLLM(cfg.AI.LLMBaseURL, cfg.AI.LLMModel).
+		WithAuth(signer)
+
+	// 策略与权限缓存：启动预加载一次，之后按 TTL 的一半周期刷新。
+	//
+	// 只有预加载、没有刷新时，这份数据会在 TTL 到期后自然消失，而读路径又是
+	// "命中缓存才返回"，结果就是缓存大部分时间是空的、每次都回源——预加载形同虚设。
+	// 加上定时刷新，"启动预加载 + TTL 刷新"才是一句完整的话。
+	if cacheClient != nil && complianceClient != nil {
+		refreshPolicies := func() error {
+			return cacheClient.PreloadPolicies(backgroundCtx, func() (interface{}, error) {
+				return complianceClient.GetPolicyForCache()
+			})
+		}
+
+		// 权限与策略同样预加载：只给策略做预加载、权限靠读时回填，
+		// 结果是每个账号的第一次调用都要打链上，冷启动命中率为 0。
+		refreshPermissions := func() {
+			n, err := handler.WarmPermissionCache(backgroundCtx)
+			if err != nil {
+				log.Printf("[WARN] permission cache refresh failed: %v", err)
+				return
+			}
+			if n > 0 {
+				log.Printf("[INFO] permission cache refreshed: %d accounts", n)
+			}
+		}
+
+		if err := refreshPolicies(); err != nil {
+			log.Printf("[WARN] policy preload failed: %v", err)
+		} else {
+			log.Println("[INFO] policies preloaded to cache")
+		}
+		refreshPermissions()
+
+		go func() {
+			ticker := time.NewTicker(policyRefreshInterval(cfg.Redis.PolicyCacheTTLSecs))
+			defer ticker.Stop()
+
+			for {
+				select {
+				case <-backgroundCtx.Done():
+					log.Println("[INFO] policy cache refresher stopped")
+					return
+				case <-ticker.C:
+					if err := refreshPolicies(); err != nil {
+						// 刷新失败不退出：缓存里还是上一次的策略，比没有策略好；
+						// 但必须每轮都打 WARN，否则"策略过期没人知道"。
+						log.Printf("[WARN] policy refresh failed: %v", err)
+					}
+					refreshPermissions()
+				}
+			}
+		}()
+	}
 
 	// 启动 MQ 消费服务（异步对账）
 	if mqClient != nil {
@@ -138,9 +194,6 @@ func run() error {
 	r.Use(gin.Recovery())
 	r.Use(middleware.RequestID(), middleware.AccessLog())
 
-	handler := api.NewHandler(
-		cacheClient, accessCtrlClient, complianceClient, reconClient, mqClient, db, cfg.AI.BaseURL,
-	)
 	handler.RegisterRoutes(r)
 
 	srv := &http.Server{
@@ -225,8 +278,27 @@ func seedDemoAccounts(configured string) error {
 	return nil
 }
 
-// randomPassword 生成指定长度的随机口令。
+// newSigner 构造 token 签名器。
 //
+// 密钥来源优先级：auth.secret（可被 CHAINWISE_AUTH_SECRET 覆盖）> 一次性随机密钥。
+// 随机密钥只存在于进程内存，因此重启后所有已签发 token 立即失效——这是有意的取舍：
+// 宁可让演示环境每次重启都重新登录，也不把密钥写进仓库。
+func newSigner(configured string, ttl time.Duration) (*auth.Signer, error) {
+	if configured != "" {
+		log.Println("[INFO] token 签名密钥来自配置（不在日志中输出）")
+		return auth.NewSigner([]byte(configured), ttl), nil
+	}
+
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return nil, fmt.Errorf("generate auth secret failed: %w", err)
+	}
+	log.Printf("[WARN] auth.secret 未配置，本次运行使用一次性随机签名密钥；"+
+		"重启后已签发 token 全部失效，多实例部署请用 %s 注入同一密钥", config.EnvAuthSecret)
+	return auth.NewSigner(raw, ttl), nil
+}
+
+// randomPassword 生成指定长度的随机口令。//
 // 字符集刻意去掉 0/O/1/l/I 这类易混淆字符：这个口令是给人从日志里手抄或复制的。
 func randomPassword(n int) string {
 	const alphabet = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -242,6 +314,21 @@ func randomPassword(n int) string {
 	return string(b)
 }
 
+// policyRefreshInterval 取缓存 TTL 的一半作为刷新周期。
+//
+// 必须在 TTL 到期之前写回新值，否则中间会有一段"缓存为空、并发回源"的窗口；
+// 下限 10s 防止把 TTL 配得很小时刷新 goroutine 变成忙轮询。
+func policyRefreshInterval(ttlSecs int) time.Duration {
+	if ttlSecs <= 0 {
+		ttlSecs = 60
+	}
+	interval := time.Duration(ttlSecs/2) * time.Second
+	if interval < 10*time.Second {
+		interval = 10 * time.Second
+	}
+	return interval
+}
+
 // createHashSubmitHandler 创建 MQ 消息处理器：消费 Hash 提交消息并调用合约上链
 func createHashSubmitHandler(reconClient *contract.NodeReconciliationClient, cacheClient *cache.Cache) mq.MessageHandler {
 	return func(ctx context.Context, body []byte) error {
@@ -255,21 +342,33 @@ func createHashSubmitHandler(reconClient *contract.NodeReconciliationClient, cac
 		log.Printf("[MQ] processing hash submit: request=%s nodeType=%d", msg.RequestID, msg.NodeType)
 
 		// 调用合约提交节点 Hash
-		ready, err := reconClient.SubmitNodeHash(msg.RequestID, msg.NodeType, msg.NodeHash)
+		ready, err := reconClient.SubmitNodeHash(msg.RequestID, msg.NodeType, msg.NodeHash, msg.Submitter)
 		if err != nil {
 			return fmt.Errorf("submit node hash to chain failed: %w", err)
 		}
 
-		// 如果四节点已全部提交，自动触发对账结果推送
+		// 四节点齐备后触发对账，并把异常节点回推到缓存（供大屏展示）
 		if ready {
-			result, err := reconClient.GetReconciliationResult(msg.RequestID)
-			if err == nil && cacheClient != nil {
-				// 推送异常到 Redis 缓存（供大屏展示）
-				if !result.Consistent {
-					cacheClient.PushAnomaly(ctx, result)
+			result, rerr := reconClient.GetReconciliationResult(msg.RequestID)
+			if rerr != nil {
+				log.Printf("[WARN] reconciliation failed: request=%s err=%v", msg.RequestID, rerr)
+				return nil
+			}
+
+			if result.Consistent {
+				log.Printf("[MQ] reconciliation passed: request=%s consensus=%s",
+					msg.RequestID, result.ConsensusHash)
+				return nil
+			}
+
+			log.Printf("[MQ] reconciliation found anomalies: request=%s nodes=%v",
+				msg.RequestID, result.AnomalousNodes)
+
+			if cacheClient != nil {
+				if perr := cacheClient.PushAnomaly(ctx, result); perr != nil {
+					log.Printf("[WARN] push anomaly failed: request=%s err=%v", msg.RequestID, perr)
 				}
 			}
-			log.Printf("[MQ] reconciliation completed for request=%s consistent=%v", msg.RequestID, result.Consistent)
 		}
 
 		return nil
