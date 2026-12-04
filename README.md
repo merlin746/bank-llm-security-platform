@@ -38,7 +38,7 @@ docs/        交付文档（API 规范 / 架构设计书）
 
 | 文档 | 内容 |
 | --- | --- |
-| [API 接口规范文档](docs/API接口规范文档.md) | 统一响应结构、全部 28 条路由的请求/响应契约、管道阶段契约、指纹计算规范 |
+| [API 接口规范文档](docs/API接口规范文档.md) | 统一响应结构、全部 29 条路由的请求/响应契约、管道阶段契约、指纹计算规范 |
 | [系统架构设计书](docs/系统架构设计书.md) | 分层架构、核心模块设计、时序流程、数据设计、降级策略、技术决策与测试保障 |
 
 ## 快速开始
@@ -96,7 +96,7 @@ npm run dev                             # http://localhost:5173
 # 智能合约（Foundry，73 个用例；已用 forge 1.10.1 + solc 0.8.34 实跑全绿）
 cd chain && forge test
 
-# Go 后端（195 个用例：认证 / 合约客户端 / 五阶段编排 / 审计库）
+# Go 后端（210 个用例：认证 / 合约读写 / 五阶段编排 / 审计库）
 cd backend && go test ./...
 
 # 前端构建校验
@@ -105,21 +105,22 @@ cd frontend && npm run build
 
 ## 本机链上联调（可选，不需要 FISCO 节点）
 
-合约是普通 Solidity，网关只发标准 JSON-RPC `eth_call`，所以任意 EVM 节点都能跑通。
-仓库提供一个一键脚本：起 anvil → 编译部署 `AccessControl` → 起网关 → 断言
-「权限确实由合约裁决」。
+合约是普通 Solidity，网关只发标准 JSON-RPC，所以任意 EVM 节点都能跑通。
+仓库提供一个一键脚本：起 anvil → 编译部署 `AccessControl` → 起网关 →
+断言「权限由合约裁决」并**真实发一笔 `registerUser` 写交易**。
 
 ```powershell
 # 需要 foundry（anvil / forge / cast）与 go
 pwsh -ExecutionPolicy Bypass -File scripts/chain-e2e.ps1
 ```
 
-成功时输出三段断言：
+成功时输出四段断言：
 
 ```
 [PASS] registered owner is allowed by contract
 [PASS] unknown address is denied by contract revert
 [PASS] verdict follows the access-control stage
+[PASS] registerUser wrote to chain and reads back
 E2E OK — decisions came from the deployed contract
 ```
 
@@ -130,10 +131,26 @@ CHAINWISE_CHAIN_E2E=1 \
 CHAINWISE_CHAIN_ENDPOINT=http://127.0.0.1:8545 \
 CHAINWISE_ACCESS_CONTROL_CONTRACT=0x<已部署地址> \
 CHAINWISE_E2E_ADDRESS=0x<已注册且启用的地址> \
+CHAINWISE_E2E_FROM=0x<节点已解锁的账户地址> \   # 设置后才会跑写交易用例
 go test ./internal/contract/ -run TestChainE2E -v
 ```
 
 > 若 svm 无法下载 solc，给脚本加 `-SolcPath <solc 可执行文件路径>` 跳过自动安装。
+
+### 写交易怎么签名
+
+写交易签名器由 `backend/config.yaml` 的 `fisco.write_signer` 配置，有两种模式：
+
+| 模式 | 含义 | 适用场景 |
+| --- | --- | --- |
+| `unlocked` | 由节点用已解锁账户代签，私钥不进 Go 进程 | 本地 anvil / hardhat 联调、CI |
+| `private-key` | 从环境变量读私钥，交给 `cast` 签名（私钥会进子进程参数） | 受控的测试网环境 |
+
+`mode` 留空即只读模式：写接口统一返回 `503`，不会返回"成功"。
+
+> 为什么不用 Go 自己签：标准库没有 secp256k1，引入 go-ethereum / FISCO Go-SDK
+> 会打破本项目"零链 SDK 依赖"的约束。把签名交给 `cast` 是折中：写交易真的上链、
+> 可验证，代价是多一个运行时依赖。
 
 ## 协作规范
 

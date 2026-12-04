@@ -56,11 +56,15 @@ func abiBoolString(allowed bool, reason string) string {
 	return "0x" + out + padded
 }
 
-// newFakeChain 起一个只应答 checkAccess 的 JSON-RPC 节点。
+// newFakeChain 起一个应答 checkAccess / getUserInfo 的 JSON-RPC 节点。
+//
+// 按选择子分派：读路径的两个 view 返回结构完全不同（一个是 (bool,string)，
+// 一个是三个静态字），用同一份结果糊弄会让"解码失败"看起来像"合约拒绝"。
 func newFakeChain(t *testing.T, allowed bool, reason string) *httptest.Server {
 	t.Helper()
 
-	selector := hex.EncodeToString(keccakSelector("checkAccess(address,uint8)"))
+	checkSel := hex.EncodeToString(keccakSelector("checkAccess(address,uint8)"))
+	infoSel := hex.EncodeToString(keccakSelector("getUserInfo(address)"))
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -85,21 +89,30 @@ func newFakeChain(t *testing.T, allowed bool, reason string) *httptest.Server {
 			t.Fatalf("decode call object failed: %v", err)
 		}
 
-		// 必须真的带上了 checkAccess 的选择子：证明网关走的是 ABI 编码，
-		// 而不是随便发个空调用。
 		data := call.Data
 		if len(data) < 2+8 {
 			t.Fatalf("calldata too short: %q", data)
 		}
 		got := data[2:10]
-		if got != selector {
-			t.Errorf("calldata selector = %s, want %s (checkAccess)", got, selector)
+
+		var result string
+		switch got {
+		case checkSel:
+			result = abiBoolString(allowed, reason)
+		case infoSel:
+			// returns (Role role, DataLevel maxLevel, bool active)
+			role := "02"  // OPERATOR
+			level := "02" // CONFIDENTIAL
+			active := "01"
+			result = "0x" + encodeWord(role) + encodeWord(level) + encodeWord(active)
+		default:
+			t.Fatalf("unexpected selector %s (want checkAccess or getUserInfo)", got)
 		}
 
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"jsonrpc": "2.0",
 			"id":      req.ID,
-			"result":  abiBoolString(allowed, reason),
+			"result":  result,
 		})
 	}))
 	t.Cleanup(srv.Close)
@@ -109,10 +122,16 @@ func newFakeChain(t *testing.T, allowed bool, reason string) *httptest.Server {
 // newEngineWithChain 构造一个把合约客户端指向假链的引擎。
 func newEngineWithChain(t *testing.T, endpoint string) *gin.Engine {
 	t.Helper()
+	return newEngineWithChainAndSigner(t, endpoint, nil)
+}
+
+// newEngineWithChainAndSigner 额外注入写交易签名器。
+func newEngineWithChainAndSigner(t *testing.T, endpoint string, signer contract.WriteSigner) *gin.Engine {
+	t.Helper()
 	resetDemoUsers(t)
 
 	access := contract.NewAccessControlClientWithEndpoint(endpoint,
-		"0x0000000000000000000000000000000000000001")
+		"0x0000000000000000000000000000000000000001").WithWriteSigner(signer)
 
 	h := NewHandler(nil, access, nil, nil, (*mq.MQClient)(nil), nil, "http://127.0.0.1:8000").
 		WithAuth(testSigner)

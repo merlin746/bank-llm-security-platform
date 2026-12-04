@@ -1,9 +1,14 @@
 package contract
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"os"
 	"testing"
+
+	"github.com/chainwise/backend/internal/config"
+	"github.com/chainwise/backend/internal/model"
 )
 
 // ==================== 真实链上联调（可选执行） ====================
@@ -79,5 +84,75 @@ func TestChainE2EUnknownUserIsDenied(t *testing.T) {
 	}
 	if errors.Is(err, ErrChainUnavailable) {
 		t.Errorf("a revert must not be reported as ErrChainUnavailable: %v", err)
+	}
+}
+
+// randomAddress 生成一个随机的 20 字节地址，避免与历史运行的状态冲突。
+func randomAddress(t *testing.T) string {
+	t.Helper()
+	buf := make([]byte, 20)
+	if _, err := rand.Read(buf); err != nil {
+		t.Fatalf("generate random address failed: %v", err)
+	}
+	// 置零最高字节：保证地址是一个合法的 20 字节数值，不会变成 0x00... 之外的怪值。
+	buf[0] = 0x00
+	return "0x" + hex.EncodeToString(buf)
+}
+
+// TestChainE2ERegisterUser 用 cast 签名器发一笔真实交易，再读回验证。
+//
+// 需要额外设置 CHAINWISE_E2E_FROM 为一个**已在节点解锁**的账户地址：
+//
+//	CHAINWISE_E2E_FROM=0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266   # anvil 默认账户
+//
+// 这会把 write_signer 配成 unlocked 模式，由节点代签；私钥不进入 Go 进程。
+func TestChainE2ERegisterUser(t *testing.T) {
+	endpoint, contractAddr, _ := chainE2EConfig(t)
+
+	from := os.Getenv("CHAINWISE_E2E_FROM")
+	if from == "" {
+		t.Skip("skip write test: set CHAINWISE_E2E_FROM to an unlocked account address")
+	}
+
+	cfg := &config.FiscoConfig{
+		NodeEndpoint:          endpoint,
+		AccessControlContract: contractAddr,
+		WriteSigner: config.WriteSignerConfig{
+			Mode: config.SignerModeUnlocked,
+			From: from,
+		},
+	}
+
+	signer, err := NewCastSigner(cfg)
+	if err != nil {
+		t.Fatalf("NewCastSigner failed: %v", err)
+	}
+	client := NewAccessControlClient(cfg).WithWriteSigner(signer)
+
+	user := randomAddress(t)
+	if err := client.RegisterUser(user, model.RoleOperator, model.LevelInternal); err != nil {
+		t.Fatalf("RegisterUser on a live chain failed: %v", err)
+	}
+
+	perm, err := client.GetUserInfo(user)
+	if err != nil {
+		t.Fatalf("GetUserInfo after registration failed: %v", err)
+	}
+	if perm.Role != model.RoleOperator {
+		t.Errorf("role = %d, want %d", perm.Role, model.RoleOperator)
+	}
+	if perm.MaxAccessLevel != model.LevelInternal {
+		t.Errorf("max level = %d, want %d", perm.MaxAccessLevel, model.LevelInternal)
+	}
+	if !perm.Active {
+		t.Error("newly registered user should be active")
+	}
+
+	// 写完之后，读路径应该能给出裁决：INTERNAL 允许，CONFIDENTIAL 拒绝。
+	if ok, _, err := client.CheckAccess(user, int(model.LevelInternal)); err != nil || !ok {
+		t.Errorf("CheckAccess(INTERNAL) = %v, %v; want true", ok, err)
+	}
+	if ok, _, err := client.CheckAccess(user, int(model.LevelConfidential)); err != nil || ok {
+		t.Errorf("CheckAccess(CONFIDENTIAL) = %v, %v; want false", ok, err)
 	}
 }

@@ -1,7 +1,9 @@
 package contract
 
 import (
+	"errors"
 	"fmt"
+	"strconv"
 
 	"github.com/chainwise/backend/internal/config"
 	"github.com/chainwise/backend/internal/model"
@@ -11,14 +13,17 @@ import (
 // Solidity 的 enum（Role / DataLevel）在 ABI 中的规范类型是 uint8，
 // 所以签名里写 uint8 而不是 Role/DataLevel，写错会算出错误的选择子。
 const (
-	sigCheckAccess = "checkAccess(address,uint8)"
-	sigGetUserInfo = "getUserInfo(address)"
+	sigCheckAccess  = "checkAccess(address,uint8)"
+	sigGetUserInfo  = "getUserInfo(address)"
+	sigRegisterUser = "registerUser(address,uint8,uint8)"
 )
 
 type AccessControlClient struct {
 	cfg          *config.FiscoConfig
 	contractAddr string
 	rpc          *rpcClient
+	// signer 是写交易的签名器；为 nil 表示只读模式，写接口返回 ErrSignerUnavailable。
+	signer WriteSigner
 }
 
 // NewAccessControlClient 用配置里的节点地址与合约地址构造客户端。
@@ -45,10 +50,21 @@ func NewAccessControlClientWithEndpoint(endpoint, contractAddr string) *AccessCo
 	}
 }
 
-// ensureReady 检查发起 eth_call 的必要配置是否齐备。
+// WithWriteSigner 注入写交易签名器，返回自身以便链式调用。
 //
+// 不注入即只读模式：写接口会明确返回 ErrSignerUnavailable，
+// 而不是静默跳过——"以为改了链上权限、其实什么也没发生"是最坏的失败模式。
+func (c *AccessControlClient) WithWriteSigner(signer WriteSigner) *AccessControlClient {
+	if c != nil {
+		c.signer = signer
+	}
+	return c
+}
+
 // 这些情况都归入 ErrChainUnavailable：调用方需要知道“现在问不到链”，
 // 而不是收到一个看起来像业务拒绝的 false。
+//
+// ensureReady 检查发起 eth_call 的必要配置是否齐备。
 func (c *AccessControlClient) ensureReady() error {
 	if c == nil {
 		return fmt.Errorf("%w: access control client is not initialized", ErrChainUnavailable)
@@ -163,21 +179,39 @@ func (c *AccessControlClient) GetUserInfo(userAddr string) (*model.UserPermissio
 	}, nil
 }
 
-// RegisterUser 需要发送写交易（registerUser(address,Role,DataLevel)），当前明确不支持。
+// RegisterUser 发送真实交易调用 registerUser(address,Role,DataLevel)。
 //
-// 为什么不能“顺手实现”：写交易必须用 owner 账户的 secp256k1 私钥对交易签名，
-// 而标准库没有 secp256k1，本环境又不允许新增 go-ethereum / FISCO BCOS Go-SDK 依赖。
-// 没有签名器时，任何“成功”都只能是伪造的；伪造成功比返回错误更危险。
-//
-// 替换点：引入 FISCO BCOS Go-SDK（或 go-ethereum 的 crypto + 自建交易）后，在这里
-// 构造 registerUser 的 calldata、签名、发送并等待回执；签名器应从安全配置/HSM 注入，
-// 不要硬编码私钥。
+// 签名由注入的 WriteSigner 完成（默认实现走 cast）：Go 不持有私钥，
+// 只负责构造调用、广播与解析回执。没有签名器时返回 ErrSignerUnavailable，
+// 绝不返回 nil 假装成功——写接口"假成功"会让权限以为是链上改过了。
 func (c *AccessControlClient) RegisterUser(userAddr string, role model.UserRole, level model.DataLevel) error {
-	if c == nil {
-		return fmt.Errorf("%w: access control client is not initialized", ErrChainUnavailable)
+	if err := c.ensureReady(); err != nil {
+		return err
 	}
-	return fmt.Errorf("not implemented: registerUser requires a transaction signer (secp256k1 key); " +
-		"inject a FISCO BCOS Go-SDK signer at AccessControlClient.RegisterUser")
+	if c.signer == nil {
+		return fmt.Errorf("%w: registerUser requires fisco.write_signer to be configured", ErrSignerUnavailable)
+	}
+	if role == model.RoleNone {
+		// 合约侧同样会拒绝 NONE，这里先拦掉可以少一次无效广播。
+		return errors.New("register user: role NONE cannot be registered")
+	}
+	if level < model.LevelPublic || level > model.LevelTopSecret {
+		return fmt.Errorf("register user: data level %d is outside the enum range", level)
+	}
+	if _, err := encodeAddress(userAddr); err != nil {
+		return fmt.Errorf("register user: %w", err)
+	}
+
+	if _, err := c.signer.Send(
+		c.contractAddr,
+		sigRegisterUser,
+		userAddr,
+		strconv.FormatUint(uint64(role), 10),
+		strconv.FormatUint(uint64(level), 10),
+	); err != nil {
+		return fmt.Errorf("register user %s: %w", userAddr, err)
+	}
+	return nil
 }
 
 // BatchLoadUsers 当前无法实现：AccessControl 只有 mapping(address => UserPermission)

@@ -208,6 +208,10 @@ fisco:
   access_control_contract: "$contractAddr"
   compliance_policy_contract: "0x0000000000000000000000000000000000000002"
   reconciliation_contract: "0x0000000000000000000000000000000000000003"
+  write_signer:
+    # anvil 的账户是解锁的：由节点代签，私钥不进 Go 进程
+    mode: "unlocked"
+    from: "$deployer"
 ai:
   base_url: "http://127.0.0.1:9999"
   llm_base_url: ""
@@ -242,13 +246,19 @@ log:
     $denied = Invoke-Json "http://127.0.0.1:$GatewayPort/api/gateway/access-test" $headers `
         @{ role = '风控审核员'; dataLevel = 'L2'; action = '查询'; userAddr = '0x00000000000000000000000000000000000000aa' }
 
+    # 写路径：真的发一笔 registerUser 交易，再读回验证
+    $newUser = '0x00000000000000000000000000000000000000b2'
+    $registered = Invoke-Json "http://127.0.0.1:$GatewayPort/api/v1/permission/users" $headers `
+        @{ address = $newUser; role = 2; data_level = 2 }
+
     $passStage = $allowed.data.stages[2]
     $blockStage = $denied.data.stages[2]
 
     $checks = @(
         @{ name = 'registered owner is allowed by contract'; ok = ($passStage.status -eq 'pass' -and $passStage.extra.decisionSource -eq 'contract') },
         @{ name = 'unknown address is denied by contract revert'; ok = ($blockStage.status -eq 'block' -and $blockStage.extra.decisionSource -eq 'contract') },
-        @{ name = 'verdict follows the access-control stage'; ok = ($denied.data.verdict -eq 'block') }
+        @{ name = 'verdict follows the access-control stage'; ok = ($denied.data.verdict -eq 'block') },
+        @{ name = 'registerUser wrote to chain and reads back'; ok = ($registered.data.role -eq 2 -and $registered.data.max_access_level -eq 2 -and $registered.data.active -eq $true -and $registered.data.address -eq $newUser) }
     )
 
     $failed = 0

@@ -333,14 +333,16 @@ func TestGetUserInfoRejectsMalformedResult(t *testing.T) {
 	}
 }
 
-// TestAccessControlWriteAndBatchAreNotImplemented 写/批量接口必须明确报 not implemented，
-// 不能像旧桩那样伪造成功或返回假用户。
-func TestAccessControlWriteAndBatchAreNotImplemented(t *testing.T) {
+// TestAccessControlWriteRequiresSigner 写接口在没配签名器时必须显式失败。
+//
+// 这条是写路径的安全底线：没配签名器 = 链上什么都没发生，
+// 此时返回成功会让上层以为权限已经改过了。
+func TestAccessControlWriteRequiresSigner(t *testing.T) {
 	client := NewAccessControlClientWithEndpoint("http://127.0.0.1:1", testAccessContract)
 
 	err := client.RegisterUser(testUserAddress, model.RoleOperator, model.LevelConfidential)
-	if err == nil || !strings.Contains(err.Error(), "not implemented") {
-		t.Errorf("RegisterUser error = %v, want an explicit not implemented error", err)
+	if !errors.Is(err, ErrSignerUnavailable) {
+		t.Errorf("RegisterUser error = %v, want ErrSignerUnavailable", err)
 	}
 
 	users, err := client.BatchLoadUsers()
@@ -349,6 +351,76 @@ func TestAccessControlWriteAndBatchAreNotImplemented(t *testing.T) {
 	}
 	if users != nil {
 		t.Errorf("BatchLoadUsers returned %d fake users, want nil", len(users))
+	}
+}
+
+// recordingSigner 记录被调用的合约与方法参数，用来验证写路径的调用形状。
+type recordingSigner struct {
+	called    int
+	to        string
+	signature string
+	args      []string
+	err       error
+}
+
+func (s *recordingSigner) Send(to, signature string, args ...string) (*TxReceipt, error) {
+	s.called++
+	s.to = to
+	s.signature = signature
+	s.args = args
+	if s.err != nil {
+		return nil, s.err
+	}
+	return &TxReceipt{Hash: "0xabc", Status: 1}, nil
+}
+
+// TestRegisterUserSendsOnChainTransaction 注入签名器后，写路径调用合约的 registerUser。
+func TestRegisterUserSendsOnChainTransaction(t *testing.T) {
+	signer := &recordingSigner{}
+	client := NewAccessControlClientWithEndpoint("http://127.0.0.1:1", testAccessContract).
+		WithWriteSigner(signer)
+
+	if err := client.RegisterUser(testUserAddress, model.RoleOperator, model.LevelConfidential); err != nil {
+		t.Fatalf("RegisterUser failed: %v", err)
+	}
+
+	if signer.called != 1 {
+		t.Fatalf("signer called %d times, want 1", signer.called)
+	}
+	if signer.to != testAccessContract {
+		t.Errorf("send to = %q, want contract %q", signer.to, testAccessContract)
+	}
+	if signer.signature != sigRegisterUser {
+		t.Errorf("signature = %q, want %q", signer.signature, sigRegisterUser)
+	}
+	want := []string{testUserAddress, "2", "2"} // RoleOperator=2, LevelConfidential=2
+	if len(signer.args) != len(want) {
+		t.Fatalf("args = %v, want %v", signer.args, want)
+	}
+	for i := range want {
+		if signer.args[i] != want[i] {
+			t.Errorf("args[%d] = %q, want %q", i, signer.args[i], want[i])
+		}
+	}
+}
+
+// TestRegisterUserRejectsInvalidInput 非法入参不该白白广播一笔失败交易。
+func TestRegisterUserRejectsInvalidInput(t *testing.T) {
+	signer := &recordingSigner{}
+	client := NewAccessControlClientWithEndpoint("http://127.0.0.1:1", testAccessContract).
+		WithWriteSigner(signer)
+
+	if err := client.RegisterUser(testUserAddress, model.RoleNone, model.LevelPublic); err == nil {
+		t.Error("RegisterUser should reject role NONE")
+	}
+	if err := client.RegisterUser(testUserAddress, model.RoleOperator, model.DataLevel(9)); err == nil {
+		t.Error("RegisterUser should reject an out-of-range data level")
+	}
+	if err := client.RegisterUser("not-an-address", model.RoleOperator, model.LevelPublic); err == nil {
+		t.Error("RegisterUser should reject a malformed address")
+	}
+	if signer.called != 0 {
+		t.Errorf("signer called %d times for invalid input, want 0", signer.called)
 	}
 }
 
