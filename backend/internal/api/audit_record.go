@@ -46,10 +46,13 @@ func requestIDFrom(c *gin.Context) string {
 
 // resolveUsername 解析调用者身份，用于审计留痕。
 //
-// 当前认证是演示实现（登录只签发不透明 token），因此优先取 X-Username 头。
-// 接入 JWT 或链上签名后，这里应改为从 token 的 subject / 恢复出的地址读取——
-// 那正是本函数被抽出来的原因：替换点只有这一处。
+// 身份只有一个可信来源：认证中间件从签名 token 里解出的 sub。
+// 请求头 X-Username 是可被任意伪造的，只在"没有挂认证中间件"的单元测试回退路径上
+// 使用；受保护路由已由中间件保证 token 有效，线上请求走不到这条回退。
 func resolveUsername(c *gin.Context) string {
+	if claims, ok := middleware.IdentityFromGin(c); ok && claims.Subject != "" {
+		return claims.Subject
+	}
 	if name := c.GetHeader("X-Username"); name != "" {
 		return name
 	}

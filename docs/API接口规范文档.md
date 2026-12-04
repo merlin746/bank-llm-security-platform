@@ -18,7 +18,7 @@
 | 请求体格式 | `application/json; charset=utf-8` |
 | 响应体格式 | `application/json; charset=utf-8` |
 | 字符编码 | UTF-8 |
-| 认证方式 | 请求头 `Authorization: Bearer <token>`（演示阶段为占位令牌） |
+| 认证方式 | 请求头 `Authorization: Bearer <token>`。`POST /api/auth/login` 与 `GET /api/v1/health` 免认证；**其余路由缺 token / token 非法 / 已过期一律 `401`** |
 | 时间格式 | 秒级 Unix 时间戳（链上字段）；`YYYY-MM-DD HH:mm:ss`（展示字段） |
 
 ### 1.2 路由分层说明
@@ -70,6 +70,7 @@
 | `409` | 资源冲突 | 用户名重复 |
 | `500` | 服务内部错误 | 服务端异常 |
 | `502` | 上游服务不可用 | AI 微服务（FastAPI）不可达 |
+| `503` | 依赖不可用 | 链节点未配置或不可达（`ErrChainUnavailable`）；权限/策略查询类接口在此时返回 503，而不是伪造数据或谎报 404 |
 
 > **注意**：HTTP 状态码表达**传输/资源层面**的结果，`code` 表达**业务层面**的结果，两者独立。前端拦截器以 `code !== 0` 判定业务失败。
 
@@ -418,10 +419,15 @@
 
 ```jsonc
 {
-  "token": "demo-token-1700000000000000000",
+  "token": "eyJzdWIiOiJhZG1pbiIsInJvbGUiOiJ….<hmac>",
   "user": { "username": "admin", "role": "管理员", "dataLevel": "L4" }
 }
 ```
+
+> `token` 是 HMAC-SHA256 签名的 `base64url(payload).base64url(signature)`，
+> payload 内含 `sub` / `role` / `data_level` / `iat` / `exp`（默认有效期 2 小时，
+> 由 `auth.token_ttl_seconds` 配置）。客户端只需原样放进 `Authorization` 头，
+> 不需要也不应该依赖 payload 里的字段做鉴权——服务端以验签结果为准。
 
 **错误**
 

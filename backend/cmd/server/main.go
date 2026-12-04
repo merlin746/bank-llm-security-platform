@@ -16,6 +16,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/chainwise/backend/internal/api"
+	"github.com/chainwise/backend/internal/auth"
 	"github.com/chainwise/backend/internal/cache"
 	"github.com/chainwise/backend/internal/config"
 	"github.com/chainwise/backend/internal/contract"
@@ -65,6 +66,13 @@ func run() error {
 		return fmt.Errorf("seed demo password failed: %w", err)
 	}
 
+	// token 签名密钥：仓库不保存密钥，未配置时生成一次性随机密钥。
+	// 后果必须说清楚——重启后已签发的 token 全部失效，多实例部署必须共用同一个密钥。
+	signer, err := newSigner(cfg.Auth.Secret, time.Duration(cfg.Auth.TokenTTLSeconds)*time.Second)
+	if err != nil {
+		return fmt.Errorf("init auth signer failed: %w", err)
+	}
+
 	// 链下审计数据库：不可用时降级为"无审计模式"，主链路照常提供服务。
 	var db *store.Store
 	db, err = store.New(&cfg.Database)
@@ -110,16 +118,37 @@ func run() error {
 	backgroundCtx, stopBackground := context.WithCancel(context.Background())
 	defer stopBackground()
 
-	// 策略缓存：启动预加载一次，之后按 TTL 的一半周期刷新。
+	// handler 提前构造：下面的缓存预加载需要调用它的 WarmPermissionCache。
+	handler := api.NewHandler(
+		cacheClient, accessCtrlClient, complianceClient, reconClient, mqClient, db, cfg.AI.BaseURL,
+	).
+		WithSecurityPolicy(cfg.Security.AIUnavailablePolicy).
+		WithLLM(cfg.AI.LLMBaseURL, cfg.AI.LLMModel).
+		WithAuth(signer)
+
+	// 策略与权限缓存：启动预加载一次，之后按 TTL 的一半周期刷新。
 	//
 	// 只有预加载、没有刷新时，这份数据会在 TTL 到期后自然消失，而读路径又是
 	// "命中缓存才返回"，结果就是缓存大部分时间是空的、每次都回源——预加载形同虚设。
 	// 加上定时刷新，"启动预加载 + TTL 刷新"才是一句完整的话。
 	if cacheClient != nil && complianceClient != nil {
 		refreshPolicies := func() error {
-			return cacheClient.PreloadPolicies(context.Background(), func() (interface{}, error) {
+			return cacheClient.PreloadPolicies(backgroundCtx, func() (interface{}, error) {
 				return complianceClient.GetPolicyForCache()
 			})
+		}
+
+		// 权限与策略同样预加载：只给策略做预加载、权限靠读时回填，
+		// 结果是每个账号的第一次调用都要打链上，冷启动命中率为 0。
+		refreshPermissions := func() {
+			n, err := handler.WarmPermissionCache(backgroundCtx)
+			if err != nil {
+				log.Printf("[WARN] permission cache refresh failed: %v", err)
+				return
+			}
+			if n > 0 {
+				log.Printf("[INFO] permission cache refreshed: %d accounts", n)
+			}
 		}
 
 		if err := refreshPolicies(); err != nil {
@@ -127,6 +156,7 @@ func run() error {
 		} else {
 			log.Println("[INFO] policies preloaded to cache")
 		}
+		refreshPermissions()
 
 		go func() {
 			ticker := time.NewTicker(policyRefreshInterval(cfg.Redis.PolicyCacheTTLSecs))
@@ -143,6 +173,7 @@ func run() error {
 						// 但必须每轮都打 WARN，否则"策略过期没人知道"。
 						log.Printf("[WARN] policy refresh failed: %v", err)
 					}
+					refreshPermissions()
 				}
 			}
 		}()
@@ -163,9 +194,6 @@ func run() error {
 	r.Use(gin.Recovery())
 	r.Use(middleware.RequestID(), middleware.AccessLog())
 
-	handler := api.NewHandler(
-		cacheClient, accessCtrlClient, complianceClient, reconClient, mqClient, db, cfg.AI.BaseURL,
-	).WithSecurityPolicy(cfg.Security.AIUnavailablePolicy)
 	handler.RegisterRoutes(r)
 
 	srv := &http.Server{
@@ -250,8 +278,27 @@ func seedDemoAccounts(configured string) error {
 	return nil
 }
 
-// randomPassword 生成指定长度的随机口令。
+// newSigner 构造 token 签名器。
 //
+// 密钥来源优先级：auth.secret（可被 CHAINWISE_AUTH_SECRET 覆盖）> 一次性随机密钥。
+// 随机密钥只存在于进程内存，因此重启后所有已签发 token 立即失效——这是有意的取舍：
+// 宁可让演示环境每次重启都重新登录，也不把密钥写进仓库。
+func newSigner(configured string, ttl time.Duration) (*auth.Signer, error) {
+	if configured != "" {
+		log.Println("[INFO] token 签名密钥来自配置（不在日志中输出）")
+		return auth.NewSigner([]byte(configured), ttl), nil
+	}
+
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return nil, fmt.Errorf("generate auth secret failed: %w", err)
+	}
+	log.Printf("[WARN] auth.secret 未配置，本次运行使用一次性随机签名密钥；"+
+		"重启后已签发 token 全部失效，多实例部署请用 %s 注入同一密钥", config.EnvAuthSecret)
+	return auth.NewSigner(raw, ttl), nil
+}
+
+// randomPassword 生成指定长度的随机口令。//
 // 字符集刻意去掉 0/O/1/l/I 这类易混淆字符：这个口令是给人从日志里手抄或复制的。
 func randomPassword(n int) string {
 	const alphabet = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"

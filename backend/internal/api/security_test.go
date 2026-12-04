@@ -190,7 +190,8 @@ func TestAttackTestDegradeIsExplicit(t *testing.T) {
 func TestAttackTestDenyPolicyIsFailClosed(t *testing.T) {
 	resetDemoUsers(t)
 	h := NewHandler(nil, nil, nil, nil, (*mq.MQClient)(nil), nil, "http://127.0.0.1:8000").
-		WithSecurityPolicy(config.PolicyDeny)
+		WithSecurityPolicy(config.PolicyDeny).
+		WithAuth(testSigner)
 	r := gin.New()
 	h.RegisterRoutes(r)
 
@@ -225,7 +226,7 @@ func TestAttackTestRuleHitSkipsAICall(t *testing.T) {
 	defer ai.Close()
 
 	resetDemoUsers(t)
-	h := NewHandler(nil, nil, nil, nil, (*mq.MQClient)(nil), nil, ai.URL)
+	h := NewHandler(nil, nil, nil, nil, (*mq.MQClient)(nil), nil, ai.URL).WithAuth(testSigner)
 	r := gin.New()
 	h.RegisterRoutes(r)
 

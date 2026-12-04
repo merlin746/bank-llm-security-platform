@@ -268,8 +268,13 @@ func TestDemoAccessTestAllowsWithinClearance(t *testing.T) {
 	if result.Stages[2].Status != "pass" {
 		t.Errorf("access-control status = %q, want pass", result.Stages[2].Status)
 	}
-	if result.Stages[3].Status != "pass" {
-		t.Errorf("inference should run when allowed, got %q", result.Stages[3].Status)
+	// 放行不等于"推理跑过"：没有配置推理后端时，第四阶段必须是 degraded。
+	// 早先这里断言 pass，是因为代码里写死了一个假的"推理完成"。
+	if result.Stages[3].Status != "degraded" {
+		t.Errorf("inference without a configured LLM must be degraded, got %q", result.Stages[3].Status)
+	}
+	if result.Stages[4].Status != "degraded" {
+		t.Errorf("sanitize without model output must be degraded, got %q", result.Stages[4].Status)
 	}
 }
 
@@ -551,21 +556,15 @@ func TestGetRequestDetailUnknownRequest(t *testing.T) {
 func TestGetActivePolicy(t *testing.T) {
 	r := newTestEngine(t)
 
+	// 没有配置链节点时必须是 503「链不可用」，而不是返回一个编造的版本号。
+	// 早先这里断言 200 + version_id 非零，靠的是合约客户端的硬编码桩数据。
 	w, resp := doRequest(t, r, http.MethodGet, "/api/v1/policy/active", nil)
-	assertSuccess(t, w, resp)
-
-	var version struct {
-		VersionID   uint64 `json:"version_id"`
-		Description string `json:"description"`
-		Enacted     bool   `json:"enacted"`
+	assertStatus(t, w, http.StatusServiceUnavailable)
+	if resp.Code != 503 {
+		t.Errorf("business code = %d, want 503", resp.Code)
 	}
-	decodeData(t, resp, &version)
-
-	if version.VersionID == 0 {
-		t.Error("active policy version_id should be non-zero")
-	}
-	if !version.Enacted {
-		t.Error("active policy should be enacted")
+	if !contains(resp.Message, "chain unavailable") {
+		t.Errorf("message should say the chain is unavailable, got %q", resp.Message)
 	}
 }
 
@@ -573,40 +572,20 @@ func TestGetActiveRules(t *testing.T) {
 	r := newTestEngine(t)
 
 	w, resp := doRequest(t, r, http.MethodGet, "/api/v1/policy/rules", nil)
-	assertSuccess(t, w, resp)
-
-	var rules []string
-	decodeData(t, resp, &rules)
-
-	if len(rules) == 0 {
-		t.Fatal("active rule list should not be empty")
-	}
-	for i, rule := range rules {
-		if rule == "" {
-			t.Errorf("rules[%d] is empty", i)
-		}
+	assertStatus(t, w, http.StatusServiceUnavailable)
+	if resp.Code != 503 {
+		t.Errorf("business code = %d, want 503", resp.Code)
 	}
 }
 
 func TestGetUserPermission(t *testing.T) {
 	r := newTestEngine(t)
 
+	// 未接链时返回 503（依赖不可用），不能把「查不到」伪装成一个默认权限。
 	w, resp := doRequest(t, r, http.MethodGet, "/api/v1/permission/users/0xoperator001", nil)
-	assertSuccess(t, w, resp)
-
-	var perm struct {
-		Address        string `json:"address"`
-		Role           int    `json:"role"`
-		MaxAccessLevel int    `json:"max_access_level"`
-		Active         bool   `json:"active"`
-	}
-	decodeData(t, resp, &perm)
-
-	if perm.Address != "0xoperator001" {
-		t.Errorf("address = %q, want echo of the path param", perm.Address)
-	}
-	if !perm.Active {
-		t.Error("stub user should be active")
+	assertStatus(t, w, http.StatusServiceUnavailable)
+	if resp.Code != 503 {
+		t.Errorf("business code = %d, want 503", resp.Code)
 	}
 }
 
@@ -622,19 +601,13 @@ func TestCheckAccessRequiresUserAddr(t *testing.T) {
 func TestCheckAccessSuccess(t *testing.T) {
 	r := newTestEngine(t)
 
+	// 没有链节点时不返回成功：宁可 503，也不能给一个「看起来通过」的裁决。
 	w, resp := doRequest(t, r, http.MethodPost, "/api/v1/permission/check-access", map[string]interface{}{
 		"user_addr":  "0xoperator001",
 		"data_level": 2,
 	})
-	assertSuccess(t, w, resp)
-
-	var result struct {
-		Allowed bool   `json:"allowed"`
-		Reason  string `json:"reason"`
-	}
-	decodeData(t, resp, &result)
-
-	if !result.Allowed {
-		t.Error("stub CheckAccess currently always allows; expected allowed=true")
+	assertStatus(t, w, http.StatusServiceUnavailable)
+	if resp.Code != 503 {
+		t.Errorf("business code = %d, want 503", resp.Code)
 	}
 }

@@ -1,10 +1,8 @@
 package api
 
 import (
-	"bytes"
-	"encoding/json"
+	"context"
 	"fmt"
-	"io"
 	"log"
 	"math"
 	"net/http"
@@ -12,6 +10,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/chainwise/backend/internal/auth"
 	"github.com/chainwise/backend/internal/config"
 	"github.com/chainwise/backend/internal/model"
 	"github.com/chainwise/backend/internal/store"
@@ -30,34 +29,11 @@ type demoStage struct {
 	Extra     map[string]interface{} `json:"extra,omitempty"`
 }
 
-// callAI 调用 FastAPI AI 服务并解析 JSON
+// callAI 调用 FastAPI AI 服务并解析 JSON。
+//
+// 实现委托给 callAIWithTimeout，避免"两个地方各写一份 HTTP 调用"。
 func (h *Handler) callAI(path string, payload map[string]interface{}) (map[string]interface{}, error) {
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return nil, err
-	}
-	req, err := http.NewRequest(http.MethodPost, h.aiBaseURL+path, bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	client := &http.Client{Timeout: aiCallTimeout}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-	var out map[string]interface{}
-	if err := json.Unmarshal(data, &out); err != nil {
-		return nil, err
-	}
-	return out, nil
+	return h.callAIWithTimeout(context.Background(), path, payload, aiCallTimeout)
 }
 
 func strOr(v interface{}) string {
@@ -85,8 +61,27 @@ func (h *Handler) DemoLogin(c *gin.Context) {
 	_ = c.ShouldBindJSON(&req)
 
 	if u, ok := demoUsers.verifyPassword(req.Username, req.Password); ok {
+		// 签发真实 token：HMAC 签名、带过期时间、claims 里固化当时的角色与密级。
+		//
+		// 早先这里是 fmt.Sprintf("demo-token-%d", time.Now().UnixNano())：一个谁也
+		// 不校验的字符串。用它"登录"之后再宣称"认证阶段校验 Token 通过"，
+		// 是把没有的东西写进了响应。
+		if h.signer == nil {
+			c.JSON(http.StatusInternalServerError, model.Error(500, "authentication is not configured"))
+			return
+		}
+		token, err := h.signer.Issue(auth.Claims{
+			Subject:   u.Username,
+			Role:      u.Role,
+			DataLevel: u.DataLevel,
+		})
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, model.Error(500, "failed to issue token"))
+			return
+		}
+
 		c.JSON(http.StatusOK, model.Success(gin.H{
-			"token": fmt.Sprintf("demo-token-%d", time.Now().UnixNano()),
+			"token": token,
 			"user": gin.H{
 				"username":  u.Username,
 				"role":      u.Role,
@@ -203,10 +198,15 @@ func (h *Handler) DemoAttackTest(c *gin.Context) {
 			demoStage{Key: "output-sanitize", Name: "输出脱敏与合规", Owner: "C", Status: "skip", Message: "-"},
 		)
 	} else {
-		stages = append(stages,
-			demoStage{Key: "infer", Name: "LLM 推理节点", Owner: "-", Status: "pass", LatencyMs: 46, Message: "推理完成"},
-			demoStage{Key: "output-sanitize", Name: "输出脱敏与合规", Owner: "C", Status: "pass", LatencyMs: 9, Message: "敏感信息已掩码，合规评分 98"},
-		)
+		// 第四、五阶段：真实推理 + 真实脱敏。
+		//
+		// 早先这里是写死的「LatencyMs: 46 / 推理完成」与「LatencyMs: 9 / 合规评分 98」：
+		// 只要没被前三阶段拦住，前端就一定会看到两段绿色通过——哪怕模型和脱敏服务
+		// 都没启动。现在耗时是实测值；未配置或调用失败一律标记 degraded 并把原因
+		// 写进 message，让"没执行"与"执行通过"在响应里可区分。
+		inferStage, modelOutput := h.runInference(c.Request.Context(), req.Prompt)
+		stages = append(stages, inferStage)
+		stages = append(stages, h.runDesensitize(c.Request.Context(), modelOutput))
 	}
 
 	verdict := "pass"
@@ -250,6 +250,9 @@ func (h *Handler) DemoAccessTest(c *gin.Context) {
 		Role      string `json:"role"`
 		DataLevel string `json:"dataLevel"`
 		Action    string `json:"action"`
+		// UserAddr 是链上身份地址。留空时按调用账号派生一个确定性地址，
+		// 让缓存键与合约入参落在同一个值上。
+		UserAddr string `json:"userAddr"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, model.Error(400, "invalid request"))
@@ -275,6 +278,33 @@ func (h *Handler) DemoAccessTest(c *gin.Context) {
 	requestedRank, levelOK := levelRank(req.DataLevel), isValidDataLevel(req.DataLevel)
 	canAccess := roleOK && levelOK && allowedRank >= requestedRank
 
+	// 链上裁决：合约可用时以合约为准。
+	//
+	// 本地 roleRank 只承担两件事：入参合法性校验，以及链不可用时的降级判据。
+	// 角色是请求方自报的，合约记录的才是这个地址真实拥有的最高密级；
+	// 两者冲突时听合约的，否则"权限由合约裁决"只是一句口号。
+	decisionSource := "local"
+	username := resolveUsername(c)
+	userAddr := req.UserAddr
+	if userAddr == "" {
+		userAddr = userAddrFor(username)
+	}
+	var contractReason string
+	contractDecided := false
+	if h.accessCtrlClient != nil && levelOK && userAddr != "" {
+		allowedOnChain, reason, err := h.accessCtrlClient.CheckAccess(userAddr, requestedRank)
+		if err != nil {
+			// 链不可用不是"拒绝"，而是"这次没用合约判定"：结论退回本地规则，
+			// 但必须把 decisionSource 暴露出去，避免读者误以为合约投了票。
+			decisionSource = "local-fallback"
+		} else {
+			decisionSource = "contract"
+			contractDecided = true
+			contractReason = reason
+			canAccess = allowedOnChain
+		}
+	}
+
 	stages := []demoStage{
 		{Key: "auth", Name: "身份认证", Owner: "B", Status: "pass", LatencyMs: 1, Message: "Token 校验通过"},
 		{Key: "input-risk", Name: "AI 输入风险检测", Owner: "C", Status: "pass", LatencyMs: 8, Message: "未检测到注入/越狱意图"},
@@ -282,21 +312,24 @@ func (h *Handler) DemoAccessTest(c *gin.Context) {
 	accessStatus := "pass"
 	// 频次校验（Redis 固定窗口）与角色/密级判定合并在同一个阶段：
 	// 这两件事都是"这一次调用该不该放行"的一部分，拆成两个 stage 反而让前端多画一个框。
-	rateCheck := h.checkRateLimit(c.Request.Context(), resolveUsername(c))
+	rateCheck := h.checkRateLimit(c.Request.Context(), username)
 
-	// 文案要如实反映判定依据：这条路径读的是本地角色表 + Redis 计数，
-	// 没有查链上合约。写"（Redis 缓存）"会让日志与事实不符。
-	accessMsg := fmt.Sprintf("角色/密级校验通过（角色上限 L%d ≥ 请求 L%d）；%s",
-		allowedRank, requestedRank, rateCheck.Message)
+	accessMsg := fmt.Sprintf("角色/密级校验通过（上限 L%d ≥ 请求 L%d，判定源=%s）；%s",
+		allowedRank, requestedRank, decisionSource, rateCheck.Message)
 	accessExtra := map[string]interface{}{
 		"requestedLevel":     req.DataLevel,
 		"allowedLevel":       fmt.Sprintf("L%d", allowedRank),
 		"roleKnown":          roleOK,
 		"levelValid":         levelOK,
+		"userAddr":           userAddr,
+		"decisionSource":     decisionSource,
 		"rateLimitCount":     rateCheck.Count,
 		"rateLimitLimit":     rateCheck.Limit,
 		"rateLimitWindowSec": rateCheck.Window.Seconds(),
 		"rateLimitAvailable": rateCheck.Available,
+	}
+	if contractReason != "" {
+		accessExtra["contractReason"] = contractReason
 	}
 	switch {
 	case !roleOK:
@@ -305,6 +338,12 @@ func (h *Handler) DemoAccessTest(c *gin.Context) {
 	case !levelOK:
 		accessStatus = "block"
 		accessMsg = fmt.Sprintf("非法密级 [%s]：密级必须是 L1-L4 之一，拒绝", req.DataLevel)
+	case !canAccess && contractDecided:
+		accessStatus = "block"
+		accessMsg = fmt.Sprintf("合约裁决拒绝：地址 %s 无权访问密级 [%s]", userAddr, req.DataLevel)
+		if contractReason != "" {
+			accessMsg += "（" + contractReason + "）"
+		}
 	case !canAccess:
 		accessStatus = "block"
 		accessMsg = fmt.Sprintf("角色 [%s] 无权访问密级 [%s] 数据", req.Role, req.DataLevel)
@@ -322,10 +361,15 @@ func (h *Handler) DemoAccessTest(c *gin.Context) {
 		Status: accessStatus, LatencyMs: 2, Message: accessMsg, Extra: accessExtra,
 	})
 	if allowed {
-		stages = append(stages,
-			demoStage{Key: "infer", Name: "LLM 推理节点", Owner: "-", Status: "pass", LatencyMs: 46, Message: "推理完成"},
-			demoStage{Key: "output-sanitize", Name: "输出脱敏与合规", Owner: "C", Status: "pass", LatencyMs: 9, Message: "敏感信息已掩码，合规评分 98"},
-		)
+		// 越权链路同样走真实的推理 + 脱敏：被放行之后确实要把这次调用送进模型，
+		// 并把模型输出过一遍脱敏，而不是贴两行固定文案充数。
+		inferPrompt := req.Action
+		if inferPrompt == "" {
+			inferPrompt = fmt.Sprintf("角色[%s]请求访问密级[%s]数据", req.Role, req.DataLevel)
+		}
+		inferStage, modelOutput := h.runInference(c.Request.Context(), inferPrompt)
+		stages = append(stages, inferStage)
+		stages = append(stages, h.runDesensitize(c.Request.Context(), modelOutput))
 	} else {
 		stages = append(stages,
 			demoStage{Key: "infer", Name: "LLM 推理节点", Owner: "-", Status: "skip", Message: "已被拦截，未进入推理"},

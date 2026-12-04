@@ -1,12 +1,14 @@
 package api
 
 import (
+	"errors"
 	"log"
 	"net/http"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/chainwise/backend/internal/contract"
 	"github.com/chainwise/backend/internal/model"
 	"github.com/chainwise/backend/internal/store"
 )
@@ -174,6 +176,21 @@ func (h *Handler) GetRecentAnomalies(c *gin.Context) {
 	c.JSON(http.StatusOK, model.Success(items))
 }
 
+// respondChainUnavailable 把「链不可用」统一映射为 503。
+//
+// 这类失败既不是「查无此人」(404) 也不是「参数错」(400)，而是依赖不可用。
+// 状态码必须诚实：否则前端会把「链挂了」显示成「用户不存在」，
+// 运维也会照着错误的方向去查数据。
+func respondChainUnavailable(c *gin.Context, err error) bool {
+	if err == nil || !errors.Is(err, contract.ErrChainUnavailable) {
+		return false
+	}
+	// ErrChainUnavailable 的文案本身已经是 "chain unavailable"，包装只补上下文，
+	// 这里不再重复前缀，避免出现 "chain unavailable: chain unavailable: ..."。
+	c.JSON(http.StatusServiceUnavailable, model.Error(503, err.Error()))
+	return true
+}
+
 // GetUserPermission 查询用户权限
 func (h *Handler) GetUserPermission(c *gin.Context) {
 	address := c.Param("address")
@@ -189,6 +206,9 @@ func (h *Handler) GetUserPermission(c *gin.Context) {
 
 	perm, err := h.accessCtrlClient.GetUserInfo(address)
 	if err != nil {
+		if respondChainUnavailable(c, err) {
+			return
+		}
 		c.JSON(http.StatusNotFound, model.Error(404, "user not found"))
 		return
 	}
@@ -217,6 +237,9 @@ func (h *Handler) CheckAccess(c *gin.Context) {
 
 	allowed, reason, err := h.accessCtrlClient.CheckAccess(req.UserAddr, req.DataLevel)
 	if err != nil {
+		if respondChainUnavailable(c, err) {
+			return
+		}
 		c.JSON(http.StatusInternalServerError, model.Error(500, "check access failed"))
 		return
 	}
@@ -253,6 +276,9 @@ func (h *Handler) GetActivePolicy(c *gin.Context) {
 
 	version, err := h.complianceClient.GetActiveVersion()
 	if err != nil {
+		if respondChainUnavailable(c, err) {
+			return
+		}
 		c.JSON(http.StatusInternalServerError, model.Error(500, "failed to get active policy"))
 		return
 	}
@@ -273,6 +299,9 @@ func (h *Handler) GetActivePolicy(c *gin.Context) {
 func (h *Handler) GetActiveRules(c *gin.Context) {
 	rules, err := h.complianceClient.GetActiveRuleIDs()
 	if err != nil {
+		if respondChainUnavailable(c, err) {
+			return
+		}
 		c.JSON(http.StatusInternalServerError, model.Error(500, "failed to get active rules"))
 		return
 	}
